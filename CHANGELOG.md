@@ -4,6 +4,22 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+- Added **Amazon Nova (Bedrock)** as an Assist provider. Nova 2.5 Sonic is the
+  default, and Nova 2 Sonic is also available. Both models support voice and
+  typed turns, streamed spoken replies, and Home Assistant tool calls. Setup
+  uses AWS IAM credentials and a supported Bedrock region.
+  [Issue #23](https://github.com/matt123p/ha-gemini-live/issues/23)
+
+- Added Gemini 4 Live with **Minimal** (the fast default), **Low**, **Medium**,
+  and **High** thinking levels. With background thinking enabled, Assist keeps
+  the turn open through interim spoken updates while Gemini finishes reasoning.
+  The speech language or region dropdown for Gemini 4 Live and Gemini 3.8 Live
+  includes **Use Gemini's default** to clear the selection. The opt-in extended
+  voice library on Gemini 4 Live filters voices by the selected language or
+  region. [Issue #24](https://github.com/matt123p/ha-gemini-live/issues/24)
+
+## 1.0.13
+
 - Added an optional **Listen for a follow-up only when the model needs more info**
   setting for Gemini, OpenAI, QwenCloud, and ElevenLabs Agents. When enabled,
   replies return the satellite to wake-word mode unless the model calls

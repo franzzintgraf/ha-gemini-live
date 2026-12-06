@@ -39,6 +39,7 @@ from .gemini import GeminiLiveClient, async_create_gemini_client
 from .live import LiveConfig, LiveTool, LiveToolResponse
 from .const import (
     CONF_API_KEY,
+    CONF_AWS_SECRET_ACCESS_KEY,
     CONF_AFFECTIVE_DIALOG,
     CONF_DETAILED_LOGGING,
     CONF_ENCOURAGE_WEB_SEARCH,
@@ -53,7 +54,10 @@ from .const import (
     CONF_THINKING_LEVEL,
     CONF_TRANSCRIBE_GEMINI,
     CONF_TRANSCRIBE_GPT,
+    CONF_TRANSCRIBE_NOVA,
     CONF_VOICE,
+    CONF_SPEECH_LANGUAGE,
+    CONF_USE_EXTENDED_VOICES,
     DEFAULT_AFFECTIVE_DIALOG,
     DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SUPPORT_BARGE_IN,
@@ -66,11 +70,15 @@ from .const import (
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_SEARCH_GROUNDING,
     DOMAIN,
+    GEMINI_4_DEFAULT_THINKING_LEVEL,
+    GEMINI_4_LIVE_MODEL,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
+    NOVA_SUPPORTED_LANGUAGES,
     OPENAI_SYSTEM_INSTRUCTION,
     PROVIDER_GEMINI,
+    PROVIDER_NOVA,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
     PROVIDER_ELEVENLABS,
@@ -85,6 +93,7 @@ from .const import (
     SUPPORTED_LANGUAGES,
 )
 from .openai import OpenAIRealtimeClient
+from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
 from .sounds import (
@@ -392,6 +401,38 @@ def _format_tool_for_live(
     return LiveTool(tool.name, description, parameters)
 
 
+async def _async_load_selected_llm_apis(
+    hass: HomeAssistant, api_ids: str | list[str], llm_context: llm.LLMContext
+) -> llm.APIInstance:
+    """Keep available selected APIs when Home Assistant's merged lookup fails."""
+    try:
+        return await llm.async_get_api(
+            hass=hass, api_id=api_ids, llm_context=llm_context
+        )
+    except Exception:
+        if isinstance(api_ids, str) or len(api_ids) < 2:
+            raise
+
+        available: dict[str, llm.APIInstance] = {}
+        for api_id in api_ids:
+            try:
+                available[api_id] = await llm.async_get_api(
+                    hass=hass, api_id=api_id, llm_context=llm_context
+                )
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Could not load Home Assistant LLM API %s: %s", api_id, exc
+                )
+
+        if not available:
+            raise
+        if len(available) == 1:
+            return next(iter(available.values()))
+        return await llm.async_get_api(
+            hass=hass, api_id=list(available), llm_context=llm_context
+        )
+
+
 def _format_tools_for_live(
     tools: list[llm.Tool],
     custom_serializer: Callable[[Any], Any] | None = None,
@@ -523,6 +564,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeSTT,
         PROVIDER_QWEN: QwenRealtimeSTT,
+        PROVIDER_NOVA: NovaBedrockSTT,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsSTT,
     }.get(provider, GeminiLiveSTT)
     async_add_entities([entity_class(config_entry)])
@@ -543,6 +585,7 @@ class LiveModelSTT(SpeechToTextEntity):
     turn_store_key = GEMINI_TURN_STORE_KEY
     tts_placeholder = GEMINI_LIVE_TTS_PLACEHOLDER
     transcribe_config_key = "transcribe_output"
+    credential_config_key = CONF_API_KEY
     default_transcribe = True
     default_system_instruction = DEFAULT_SYSTEM_INSTRUCTION
     supported_language_codes = SUPPORTED_LANGUAGES
@@ -672,10 +715,10 @@ class LiveModelSTT(SpeechToTextEntity):
 
         if api_ids:
             try:
-                llm_api = await llm.async_get_api(
-                    hass=self.hass,
-                    api_id=api_ids,
-                    llm_context=llm.LLMContext(
+                llm_api = await _async_load_selected_llm_apis(
+                    self.hass,
+                    api_ids,
+                    llm.LLMContext(
                         platform=self.integration_domain,
                         context=(
                             pipeline_context
@@ -707,8 +750,9 @@ class LiveModelSTT(SpeechToTextEntity):
                 )
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning(
-                    "Could not load selected Home Assistant LLM APIs: %s. "
+                    "Could not load selected Home Assistant LLM APIs %s: %s. "
                     "Tools will be unavailable.",
+                    api_ids,
                     exc,
                 )
         else:
@@ -755,6 +799,8 @@ class LiveModelSTT(SpeechToTextEntity):
         live_config = LiveConfig(
             model=model,
             voice=voice,
+            speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
+            use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
             system_instruction=system_instruction,
             tools=live_tools,
             transcribe_output=transcribe_output,
@@ -765,11 +811,11 @@ class LiveModelSTT(SpeechToTextEntity):
                 )
             ),
             search_grounding=(self.supports_search_grounding and encourage_web_search),
-            thinking_level=(
-                {**self.entry.data, **self.entry.options}.get(
-                    CONF_THINKING_LEVEL,
-                    DEFAULT_THINKING_LEVEL,
-                )
+            thinking_level=config.get(
+                CONF_THINKING_LEVEL,
+                GEMINI_4_DEFAULT_THINKING_LEVEL
+                if model == GEMINI_4_LIVE_MODEL
+                else DEFAULT_THINKING_LEVEL,
             ),
         )
 
@@ -1684,7 +1730,7 @@ class LiveModelSTT(SpeechToTextEntity):
         """Send the audio stream directly to the configured live model."""
         turn_id = uuid4().hex[:8]
         config = {**self.entry.data, **self.entry.options}
-        api_key = config.get(CONF_API_KEY)
+        api_key = config.get(self.credential_config_key)
         model = config.get(CONF_MODEL)
         voice = config.get(CONF_VOICE)
         custom_instruction = config.get(CONF_SYSTEM_INSTRUCTION, "")
@@ -1719,7 +1765,7 @@ class LiveModelSTT(SpeechToTextEntity):
         )
 
         if not api_key:
-            _LOGGER.error("API key not configured for %s", self.integration_name)
+            _LOGGER.error("Credentials not configured for %s", self.integration_name)
             return SpeechResult(None, SpeechResultState.ERROR)
 
         return await self._async_process_audio_stream_sdk(
@@ -1789,6 +1835,19 @@ class QwenRealtimeSTT(LiveModelSTT):
 
     async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
         return QwenRealtimeClient(async_get_clientsession(self.hass), api_key)
+
+
+class NovaBedrockSTT(LiveModelSTT):
+    """Stream a Home Assistant voice turn through Amazon Nova Sonic."""
+
+    integration_name = "Amazon Nova Sonic"
+    credential_config_key = CONF_AWS_SECRET_ACCESS_KEY
+    transcribe_config_key = CONF_TRANSCRIBE_NOVA
+    default_transcribe = False
+    supported_language_codes = NOVA_SUPPORTED_LANGUAGES
+
+    async def _async_create_client(self, api_key: str) -> NovaBedrockClient:
+        return NovaBedrockClient(self.hass, {**self.entry.data, **self.entry.options})
 
 
 class ElevenLabsAgentsSTT(LiveModelSTT):

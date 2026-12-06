@@ -1,11 +1,12 @@
-# Gemini Live, GPT Realtime, Qwen Realtime, and ElevenLabs Agents for Home Assistant
+# Gemini Live, GPT Realtime, Qwen Realtime, Amazon Nova Sonic, and ElevenLabs Agents for Home Assistant
 
 [![HACS validation](https://img.shields.io/github/actions/workflow/status/matt123p/ha-gemini-live/validate.yml?branch=main&label=HACS%20validation)](https://github.com/matt123p/ha-gemini-live/actions/workflows/validate.yml)
 [![GitHub release](https://img.shields.io/github/v/release/matt123p/ha-gemini-live)](https://github.com/matt123p/ha-gemini-live/releases)
 [![License](https://img.shields.io/github/license/matt123p/ha-gemini-live)](LICENSE)
 
 This custom Home Assistant integration connects the Home Assistant voice pipeline
-directly to Google Gemini Live, OpenAI Realtime, QwenCloud Omni Realtime, or
+directly to Google Gemini Live, OpenAI Realtime, QwenCloud Omni Realtime,
+Amazon Nova Sonic, or
 ElevenLabs Agents.
 
 Doing this has the advantage of reducing the time it takes to reply because the 
@@ -56,8 +57,8 @@ the matching Live connection is closed.
 
 The shared pipeline talks to a provider-neutral live session contract. Google
 Gemini SDK details live in `gemini.py`, OpenAI WebSocket details in `openai.py`,
-QwenCloud WebSocket details in `qwen.py`, and ElevenLabs Agents details in
-`elevenlabs.py`. Provider protocol details stay outside
+QwenCloud WebSocket details in `qwen.py`, Amazon Bedrock streaming in `nova.py`,
+and ElevenLabs Agents details in `elevenlabs.py`. Provider protocol details stay outside
 the shared STT, conversation, or session-manager code.
 
 ## Provider setup
@@ -73,14 +74,20 @@ and assistants for different providers.
 
 1. Follow Home Assistant's [Gemini API-key instructions](https://www.home-assistant.io/integrations/google_generative_ai_conversation/#generate-an-api-key).
 2. Add **Gemini Live**, choose **Google Gemini**, and enter the key.
-3. Select a Live model and voice. **Gemini 3.8 Live** suits immediate voice
-   replies and smart-home commands; **Gemini 3.8 Live Extended Thinking** suits
-   more complex requests. Submit again if the form refreshes to show
-   model-specific options.
+3. Select a Live model and voice. **Gemini 4 Live** uses Google's fast default
+   mode for voice replies and smart-home commands. Submit again if the form
+   refreshes to show model-specific options.
 4. Keep **Assist** selected under **LLM APIs** to enable Home Assistant control,
    and submit the form.
 5. Select the matching **Gemini Live** conversation, STT, and TTS entities in
    your Assist pipeline.
+
+On Gemini 4 Live and both Gemini 3.8 Live models, choose a locale such as
+`en-GB` from the **Speech language / region** dropdown for spoken replies.
+Choose **Use Gemini's default** to clear a saved locale. On Gemini 4 Live,
+enable **Use the extended voice library** and submit the form to load Google's
+preset voices. After changing the locale, submit to refresh the voice picker,
+then choose a voice and save.
 
 Your account and region need access to the selected Live model. See Google's
 [available regions](https://ai.google.dev/gemini-api/docs/available-regions),
@@ -143,6 +150,20 @@ Only Home Assistant function tools are exposed. Qwen's native web search and
 hosted MCP tools are not enabled. The Google-specific grounding, thinking, and
 affective-dialog settings are hidden for Qwen. As with other cloud providers,
 microphone audio, typed messages, tool schemas, and tool results are sent to Qwen.
+
+### Amazon Nova Sonic setup
+
+1. In Amazon Bedrock, choose a region where your account can access **Nova 2 Sonic**
+   or **Nova 2.5 Sonic**. Use an AWS IAM identity allowed to call
+   `bedrock:InvokeModel` on the selected model.
+   [Bedrock IAM permissions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_bedrock.html)
+2. Add **Gemini Live**, choose **Amazon Nova (Bedrock)**, and enter the AWS
+   access key ID and secret access key. Supply the session token if the credentials
+   are temporary and update them when they expire.
+3. Select the model, AWS region, and voice. Select **Assist** under **LLM APIs**
+   for smart-home control.
+4. Select the matching **Amazon Nova Sonic** conversation, STT, and TTS entities
+   in your Assist pipeline.
 
 ### ElevenLabs Agents setup
 
@@ -338,7 +359,7 @@ upgrade to the latest version.
 | Listen for a follow-up only when the model needs more info | Available for Gemini, OpenAI, QwenCloud, and ElevenLabs Agents. When enabled, the satellite returns to wake-word mode after each reply unless the model calls `keep_listening` to request an answer. Disabled by default, preserving the current follow-up behaviour. |
 | Transcribe Gemini / GPT | Streams the model's spoken-response transcript into Home Assistant while native audio is still arriving. Disabled by default for the lowest playback latency. |
 | Google Search grounding | Gemini only. Gives the Live model access to Google's built-in Search tool for current or verifiable web information. Optional and disabled by default. Search use may add Gemini API charges. |
-| Thinking level | Gemini 3.8 Live Extended Thinking only. Choose low, medium, or high background reasoning. Higher levels may improve complex answers while increasing latency and cost. |
+| Thinking level | Gemini 4 Live offers **Minimal** (the fast default), **Low**, **Medium**, and **High**. For Gemini 3.8, select **Gemini 3.8 Live Extended Thinking** to use **Low** (default), **Medium**, or **High**. Higher levels may increase latency and cost. |
 | Encourage web search | OpenAI only. Encourages the model to use an exposed search-like Assist tool. This is a prompt hint, not Gemini Search grounding. Disabled by default. |
 | Support barge-in | Experimental: keeps microphone audio streaming while the live model is speaking so the user can interrupt a response. Requires the Home Assistant Core interrupt path and a compatible full-duplex voice client or satellite. Disabled by default. |
 | Response inactivity timeout | Closes and discards a live provider session after 15–120 seconds without response activity. Defaults to 30 seconds. This does not change Home Assistant's external-VAD listening timeout. |

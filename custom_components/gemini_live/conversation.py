@@ -19,6 +19,7 @@ from .gemini import GeminiLiveClient, async_create_gemini_client
 from .live import LiveConfig, LiveTool, LiveToolResponse
 from .const import (
     CONF_API_KEY,
+    CONF_AWS_SECRET_ACCESS_KEY,
     CONF_AFFECTIVE_DIALOG,
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
@@ -29,7 +30,10 @@ from .const import (
     CONF_THINKING_LEVEL,
     CONF_TRANSCRIBE_GEMINI,
     CONF_TRANSCRIBE_GPT,
+    CONF_TRANSCRIBE_NOVA,
     CONF_VOICE,
+    CONF_SPEECH_LANGUAGE,
+    CONF_USE_EXTENDED_VOICES,
     DEFAULT_AFFECTIVE_DIALOG,
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_THINKING_LEVEL,
@@ -39,11 +43,15 @@ from .const import (
     DEFAULT_TRANSCRIBE_GPT,
     DEFAULT_SEARCH_GROUNDING,
     DOMAIN,
+    GEMINI_4_DEFAULT_THINKING_LEVEL,
+    GEMINI_4_LIVE_MODEL,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
+    NOVA_SUPPORTED_LANGUAGES,
     OPENAI_SYSTEM_INSTRUCTION,
     PROVIDER_GEMINI,
+    PROVIDER_NOVA,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
     PROVIDER_ELEVENLABS,
@@ -64,6 +72,7 @@ from .stt import (
     _add_end_conversation_tool,
     follow_up_only_after_question,
     _add_search_tool_instruction,
+    _async_load_selected_llm_apis,
     _clear_api_issues,
     _format_tools_for_live,
     _is_connection_closed_ok,
@@ -72,6 +81,7 @@ from .stt import (
     _validate_tool_results,
 )
 from .openai import OpenAIRealtimeClient
+from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
 from .runtime import AudioStream, new_conversation_id
@@ -92,6 +102,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeConversationAgent,
         PROVIDER_QWEN: QwenRealtimeConversationAgent,
+        PROVIDER_NOVA: NovaBedrockConversationAgent,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsConversationAgent,
     }.get(provider, GeminiLiveConversationAgent)
     async_add_entities([entity_class(hass, config_entry)])
@@ -109,6 +120,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
     turn_store_key = GEMINI_TURN_STORE_KEY
     tts_placeholder = GEMINI_LIVE_TTS_PLACEHOLDER
     transcribe_config_key = "transcribe_output"
+    credential_config_key = CONF_API_KEY
     default_transcribe = True
     default_system_instruction = DEFAULT_SYSTEM_INSTRUCTION
     error_response = "Sorry, I could not get a response from the live model."
@@ -219,10 +231,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             return None, live_tools, system_instruction
 
         try:
-            llm_api = await llm.async_get_api(
-                hass=self.hass,
-                api_id=api_ids,
-                llm_context=llm_context,
+            llm_api = await _async_load_selected_llm_apis(
+                self.hass, api_ids, llm_context
             )
             api_prompt = llm_api.api_prompt
             if custom_instruction:
@@ -260,8 +270,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             return llm_api, live_tools, system_instruction
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning(
-                "Could not load selected Home Assistant LLM APIs for text "
+                "Could not load selected Home Assistant LLM APIs %s for text "
                 "path: %s. Tools will be unavailable.",
+                api_ids,
                 exc,
             )
             live_tools = _add_end_conversation_tool(
@@ -297,11 +308,11 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         conversation_ended = False
         started_at = time.monotonic()
         config = {**self.entry.data, **self.entry.options}
-        api_key = config.get(CONF_API_KEY)
+        api_key = config.get(self.credential_config_key)
         model = config.get(CONF_MODEL)
         voice = config.get(CONF_VOICE)
         if not api_key:
-            _LOGGER.error("API key not configured for %s", self.integration_name)
+            _LOGGER.error("Credentials not configured for %s", self.integration_name)
             return None
 
         llm_api, live_tools, system_instruction = await self._async_get_llm_api(
@@ -314,6 +325,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         live_config = LiveConfig(
             model=model,
             voice=voice,
+            speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
+            use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
             system_instruction=system_instruction,
             tools=live_tools,
             transcribe_output=True,
@@ -329,7 +342,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             ),
             thinking_level=config.get(
                 CONF_THINKING_LEVEL,
-                DEFAULT_THINKING_LEVEL,
+                GEMINI_4_DEFAULT_THINKING_LEVEL
+                if model == GEMINI_4_LIVE_MODEL
+                else DEFAULT_THINKING_LEVEL,
             ),
         )
 
@@ -686,6 +701,21 @@ class QwenRealtimeConversationAgent(LiveModelConversationAgent):
 
     async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
         return QwenRealtimeClient(async_get_clientsession(self.hass), api_key)
+
+
+class NovaBedrockConversationAgent(LiveModelConversationAgent):
+    """Handle typed and voice-pipeline turns through Amazon Nova Sonic."""
+
+    integration_name = "Amazon Nova Sonic"
+    conversation_event = "nova_bedrock_conversation_entry"
+    credential_config_key = CONF_AWS_SECRET_ACCESS_KEY
+    transcribe_config_key = CONF_TRANSCRIBE_NOVA
+    default_transcribe = False
+    error_response = "Sorry, I could not get a response from Amazon Nova Sonic."
+    supported_language_codes = NOVA_SUPPORTED_LANGUAGES
+
+    async def _async_create_client(self, api_key: str) -> NovaBedrockClient:
+        return NovaBedrockClient(self.hass, {**self.entry.data, **self.entry.options})
 
 
 class ElevenLabsAgentsConversationAgent(LiveModelConversationAgent):
