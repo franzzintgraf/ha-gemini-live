@@ -111,6 +111,7 @@ from .runtime import (
 )
 from .utils import (
     PCM24kTo16kStreamResampler,
+    resample_16k_to_24k,
     set_detailed_logging,
 )
 
@@ -870,10 +871,11 @@ class LiveModelSTT(SpeechToTextEntity):
             pause_before_consumer=not transcribe_output,
         )
         response_audio_resampler = PCM24kTo16kStreamResampler()
-        # Barge-in playback and the bundled 16 kHz sound cues need 16 kHz.
-        # Otherwise keep the model's native 24 kHz audio and let Core convert
-        # it for the consumer, which preserves the voice's high frequencies.
-        native_rate_output = not support_barge_in and not sound_responses_enabled
+        # Barge-in playback requires 16 kHz. Otherwise keep the model's native
+        # 24 kHz audio and let Core convert it for the consumer, which
+        # preserves the voice's high frequencies (any 16 kHz sound cue is
+        # upsampled to 24 kHz to match).
+        native_rate_output = not support_barge_in
         response_text_stream = TextStream() if transcribe_output else None
 
         # The placeholder must carry the turn id: Home Assistant caches TTS
@@ -1139,6 +1141,8 @@ class LiveModelSTT(SpeechToTextEntity):
                                             tool_args
                                         )
                                         if pcm:
+                                            if native_rate_output:
+                                                pcm = resample_16k_to_24k(pcm)
                                             session_manager.complete_conversation(
                                                 conversation_id
                                             )
@@ -1298,9 +1302,10 @@ class LiveModelSTT(SpeechToTextEntity):
                                     turn_id,
                                 )
                                 continue
-                            await response_audio_stream.add_chunk(
-                                response_audio_resampler.flush()
-                            )
+                            if not native_rate_output:
+                                await response_audio_stream.add_chunk(
+                                    response_audio_resampler.flush()
+                                )
                             session_manager.set_turn_complete(conversation_id)
                             if support_barge_in and first_audio.is_set():
                                 # The provider turn is complete, but Home
@@ -1336,9 +1341,10 @@ class LiveModelSTT(SpeechToTextEntity):
                             "[turn=%s] live-model connection closed normally",
                             turn_id,
                         )
-                        await response_audio_stream.add_chunk(
-                            response_audio_resampler.flush()
-                        )
+                        if not native_rate_output:
+                            await response_audio_stream.add_chunk(
+                                response_audio_resampler.flush()
+                            )
                         return
                     elif user_message := self._api_error_message(exc):
                         _LOGGER.warning(

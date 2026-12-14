@@ -86,7 +86,7 @@ from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
 from .runtime import AudioStream, new_conversation_id
 from .sounds import PLAY_SOUND_TOOL_NAME, async_sound_response
-from .utils import pcm_to_wav, resample_24k_to_16k
+from .utils import pcm_to_wav
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -350,7 +350,6 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
 
         text_response_parts: list[str] = []
         audio_response_chunks: list[bytes] = []
-        resampled_pcm_chunks: list[bytes] = []
         wav_data = b""
         sound_selected = False
         sound_responses_enabled = bool(
@@ -466,13 +465,6 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                             text_response_parts.append(response.text)
                         if response.audio and not sound_selected:
                             audio_response_chunks.append(response.audio)
-                            resampled_pcm_chunks.append(
-                                resample_24k_to_16k(response.audio)
-                            )
-                            wav_data = pcm_to_wav(
-                                b"".join(resampled_pcm_chunks),
-                                16000,
-                            )
                         if response.output_transcript and not sound_selected:
                             text_response_parts.append(response.output_transcript)
 
@@ -536,6 +528,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     turn_id,
                 )
                 return None
+
+        if audio_response_chunks and not sound_selected:
+            wav_data = pcm_to_wav(b"".join(audio_response_chunks), 24000)
 
         turn_store.add_audio(assistant_text, wav_data)
 

@@ -31,7 +31,11 @@ from gemini_live.stt import (
     GPTRealtimeSTT,
     _add_search_tool_instruction,
 )
-from gemini_live.utils import PCM24kTo16kStreamResampler, resample_24k_to_16k
+from gemini_live.utils import (
+    PCM24kTo16kStreamResampler,
+    resample_16k_to_24k,
+    resample_24k_to_16k,
+)
 from homeassistant.components.stt import (
     AudioBitRates,
     AudioChannels,
@@ -96,6 +100,36 @@ def test_stream_resampler_preserves_phase_across_arbitrary_chunks() -> None:
     )
 
     assert converted == resample_24k_to_16k(pcm)
+
+
+def test_resampler_anti_aliases_and_matches_pure_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Polyphase 24->16 kHz resampler attenuates ultrasonic tones and matches fallback."""
+    import math
+    import struct
+    import gemini_live.utils as utils_mod
+
+    def sine_pcm(freq: float, n_samples: int = 4800) -> bytes:
+        return struct.pack(
+            f"<{n_samples}h",
+            *[round(20000 * math.sin(2 * math.pi * freq * i / 24000)) for i in range(n_samples)],
+        )
+
+    def rms(pcm: bytes) -> float:
+        samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+        return math.sqrt(sum(s * s for s in samples) / len(samples))
+
+    low = sine_pcm(1000.0)
+    high = sine_pcm(11000.0)
+    assert rms(resample_24k_to_16k(low)) / rms(low) > 0.95
+    assert 20 * math.log10(rms(resample_24k_to_16k(high)) / rms(high)) < -50.0
+
+    numpy_out = resample_24k_to_16k(low)
+    monkeypatch.setattr(utils_mod, "np", None)
+    assert resample_24k_to_16k(low) == numpy_out
+    resampler = PCM24kTo16kStreamResampler()
+    assert resampler.process(low[:17]) + resampler.process(low[17:]) + resampler.flush() == numpy_out
 
 
 def _metadata() -> SpeechMetadata:
@@ -405,7 +439,7 @@ async def test_sound_tool_plays_cue_without_model_speech(
 
         consumer = asyncio.create_task(consume())
         expected_audio = (
-            load_sound_pcm()
+            (load_sound_pcm() if barge_in else resample_16k_to_24k(load_sound_pcm()))
             if enabled
             else resample_24k_to_16k(AUDIO_A) if barge_in else AUDIO_A
         )
@@ -499,9 +533,7 @@ async def test_typed_sound_response_and_invalid_sound_fallback(
             assert session.tool_responses[0].response["success"]
         else:
             assert response == "Fallback speech"
-            assert turns.take_audio(response) == pcm_to_wav(
-                resample_24k_to_16k(AUDIO_A)
-            )
+            assert turns.take_audio(response) == pcm_to_wav(AUDIO_A, 24000)
             assert "error" in session.tool_responses[0].response
         assert (
             manager.should_continue_conversation("conversation-1")
