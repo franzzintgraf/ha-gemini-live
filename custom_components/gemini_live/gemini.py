@@ -406,7 +406,8 @@ def _gemini_tool(
         # flow. Extended Thinking requires non-blocking declarations.
         declaration["behavior"] = behavior
     if tool.parameters:
-        declaration["parameters"] = _gemini_schema(tool.parameters)
+        if parameters := _gemini_schema(tool.parameters, top_level=True):
+            declaration["parameters"] = parameters
     return declaration
 
 
@@ -421,12 +422,14 @@ def _interaction_status(response: Any) -> str | None:
     return str(value).rsplit(".", 1)[-1].upper()
 
 
-def _gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
+def _gemini_schema(
+    schema: dict[str, Any], *, top_level: bool = False
+) -> dict[str, Any]:
     if subschemas := schema.get("allOf"):
         for subschema in subschemas:
             if "type" in subschema:
-                return _gemini_schema(subschema)
-        return _gemini_schema(subschemas[0])
+                return _gemini_schema(subschema, top_level=top_level)
+        return _gemini_schema(subschemas[0], top_level=top_level)
 
     result: dict[str, Any] = {}
     for original_key, original_value in schema.items():
@@ -455,6 +458,8 @@ def _gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
         result["type"] = "STRING"
         result["enum"] = [str(item) for item in result["enum"]]
     if result.get("type") == "OBJECT" and not result.get("properties"):
+        if top_level:
+            return {}
         result["properties"] = {"json": {"type": "STRING"}}
         result["required"] = []
     return result

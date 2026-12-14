@@ -220,10 +220,43 @@ def test_gemini_config_38_live_tools_opt_into_blocking_behaviour():
 
     declaration = config["tools"][0]["function_declarations"][0]
     assert declaration["behavior"] == "BLOCKING"
-    assert declaration["parameters"] == {
+    assert "parameters" not in declaration
+
+
+def test_gemini_config_omits_empty_top_level_parameters_but_keeps_nested_placeholder():
+    from gemini_live.sounds import PLAY_SOUND_TOOL
+
+    config = _gemini_config(
+        _make_config(
+            model="gemini-4-live",
+            tools=[
+                PLAY_SOUND_TOOL,
+                LiveTool(
+                    "nested_empty",
+                    "takes nested empty object",
+                    {
+                        "type": "object",
+                        "properties": {"data": {"type": "object"}},
+                    },
+                ),
+            ],
+        )
+    )
+
+    play_sound_decl = config["tools"][0]["function_declarations"][0]
+    assert play_sound_decl["name"] == "play_sound"
+    assert "parameters" not in play_sound_decl
+
+    nested_decl = config["tools"][1]["function_declarations"][0]
+    assert nested_decl["parameters"] == {
         "type": "OBJECT",
-        "properties": {"json": {"type": "STRING"}},
-        "required": [],
+        "properties": {
+            "data": {
+                "type": "OBJECT",
+                "properties": {"json": {"type": "STRING"}},
+                "required": [],
+            }
+        },
     }
 
 
