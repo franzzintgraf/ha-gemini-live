@@ -103,6 +103,7 @@ from .sounds import (
     async_sound_response,
 )
 from .runtime import (
+    AUDIO_STREAM_MAX_BUFFER_BYTES,
     AudioStream,
     PipelineTurn,
     TextStream,
@@ -863,6 +864,9 @@ class LiveModelSTT(SpeechToTextEntity):
         )
         response_audio_stream = AudioStream(
             lambda: session_manager.cancel_conversation(self.hass, conversation_id),
+            max_buffer_bytes=(
+                AUDIO_STREAM_MAX_BUFFER_BYTES if support_barge_in else None
+            ),
             pause_before_consumer=not transcribe_output,
         )
         response_audio_resampler = PCM24kTo16kStreamResampler()

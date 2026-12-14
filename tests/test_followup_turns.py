@@ -142,6 +142,34 @@ async def test_transcript_streams_before_audio_is_consumed(entity_class) -> None
         await manager.async_close_all()
 
 
+@pytest.mark.parametrize("entity_class", ENTITY_CLASSES)
+async def test_untranscribed_non_barge_in_turn_buffers_full_audio_without_consumer(
+    entity_class,
+) -> None:
+    """Non-barge-in turns without transcription must not throttle on a slow consumer."""
+    entity, manager, turns = _make_entity(
+        FakeHass(),
+        {"api_key": "k", CONF_SUPPORT_BARGE_IN: False, CONF_RESPONSE_TIMEOUT: 120},
+        entity_class,
+    )
+    _bind_client(entity, ScriptedClient(LongReply()))
+    mic = MicStream()
+    mic.put(MIC_CHUNK)
+    mic.close()
+    run = asyncio.create_task(_run(entity, mic, transcribe=False))
+    try:
+        async with asyncio.timeout(2):
+            await run
+        turn = await _wait_for_turn(turns)
+        assert turn is not None
+        chunks = [chunk async for chunk in turn.audio.async_chunks()]
+        assert b"".join(chunks) == LONG_AUDIO * 4
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await manager.async_close_all()
+
+
 class SilentTurn(ScriptedSession):
     """The provider heard no speech and never answers."""
 

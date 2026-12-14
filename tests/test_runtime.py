@@ -8,6 +8,7 @@ import pytest
 
 from gemini_live.live import LiveConfig
 from gemini_live.runtime import (
+    AUDIO_STREAM_MAX_BUFFER_BYTES,
     AudioStream,
     LiveSessionManager,
     active_pipeline_context,
@@ -340,6 +341,25 @@ async def test_finish_unblocks_paused_producer_without_queuing_its_chunk():
 
     chunks = [chunk async for chunk in stream.async_chunks()]
     assert chunks == [b"kept"]
+
+
+async def test_unbounded_audio_stream_does_not_pause_producer():
+    stream = AudioStream(max_buffer_bytes=None)
+    chunk_size = AUDIO_STREAM_MAX_BUFFER_BYTES
+    first_chunks = [b"a" * chunk_size, b"b" * chunk_size]
+    for chunk in first_chunks:
+        await asyncio.wait_for(stream.add_chunk(chunk), 1)
+
+    chunks_iter = stream.async_chunks()
+    assert await asyncio.wait_for(anext(chunks_iter), 1) == first_chunks[0]
+
+    later_chunks = [b"c" * chunk_size, b"d" * chunk_size]
+    for chunk in later_chunks:
+        await asyncio.wait_for(stream.add_chunk(chunk), 1)
+    stream.finish()
+
+    remaining = [chunk async for chunk in chunks_iter]
+    assert remaining == [first_chunks[1], *later_chunks]
 
 
 def test_config_signature_changes_when_barge_in_toggles():

@@ -48,31 +48,37 @@ class PipelineTurn:
 class AudioStream:
     """Buffer one live-model audio response for the TTS stage.
 
-    Once the consumer attaches, the producer (the live-session receive loop)
-    pauses in ``add_chunk`` whenever the buffer is full. Transcribed turns
-    may buffer audio before playback starts so the transcript can reach TTS
-    without a deadlock. On barge-in, ``interrupt`` can cancel the response
-    before much stale audio has been handed to Home Assistant's media
+    When ``max_buffer_bytes`` is set (used for barge-in) and the consumer
+    attaches, the producer (the live-session receive loop) pauses in
+    ``add_chunk`` whenever the buffer is full. Transcribed turns may buffer
+    audio before playback starts so the transcript can reach TTS without a
+    deadlock. Passing ``max_buffer_bytes=None`` lets non-barge-in turns buffer
+    without throttling the provider. On barge-in, ``interrupt`` can cancel the
+    response before much stale audio has been handed to Home Assistant's media
     pipeline. There is a single producer per stream.
     """
 
     def __init__(
         self,
         on_cancel: Callable[[], None] | None = None,
-        max_buffer_bytes: int = AUDIO_STREAM_MAX_BUFFER_BYTES,
+        max_buffer_bytes: int | None = AUDIO_STREAM_MAX_BUFFER_BYTES,
         pause_before_consumer: bool = True,
     ) -> None:
         """Initialize an audio stream."""
         self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._finished = False
         self._on_cancel = on_cancel
-        self._max_buffer_bytes = max(1, max_buffer_bytes)
+        self._max_buffer_bytes = (
+            max(1, max_buffer_bytes) if max_buffer_bytes is not None else None
+        )
         self._buffered_bytes = 0
         # With a streamed transcript, Home Assistant only starts the TTS stage
         # (the consumer) once enough text has arrived. Pausing the producer
         # before then would stop that text from ever arriving, so such streams
         # apply backpressure only after the consumer has attached.
-        self._backpressure = pause_before_consumer
+        self._backpressure = (
+            pause_before_consumer and self._max_buffer_bytes is not None
+        )
         self._can_produce = asyncio.Event()
         self._can_produce.set()
         self._interrupt_callbacks: set[Callable[[], None]] = set()
@@ -88,6 +94,7 @@ class AudioStream:
             return
         while (
             self._backpressure
+            and self._max_buffer_bytes is not None
             and self._buffered_bytes >= self._max_buffer_bytes
             and not self._finished
         ):
@@ -149,11 +156,15 @@ class AudioStream:
     async def async_chunks(self) -> AsyncGenerator[bytes]:
         """Yield buffered and future PCM chunks."""
         consumed = False
-        self._backpressure = True
+        if self._max_buffer_bytes is not None:
+            self._backpressure = True
         try:
             while (chunk := await self._queue.get()) is not None:
                 self._buffered_bytes -= len(chunk)
-                if self._buffered_bytes < self._max_buffer_bytes:
+                if (
+                    self._max_buffer_bytes is not None
+                    and self._buffered_bytes < self._max_buffer_bytes
+                ):
                     self._can_produce.set()
                 yield chunk
             consumed = True
