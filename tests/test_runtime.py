@@ -451,3 +451,102 @@ async def test_cancelled_listener_preserves_only_idle_conversation(end_state):
         assert (session is sessions[0]) == (end_state == "idle")
         assert not manager.is_turn_complete("conversation-1")
     await manager.async_close_all()
+
+
+async def test_idle_session_closes_after_timeout_and_resets_on_reacquire():
+    manager = LiveSessionManager(idle_timeout=0.05)
+    closed = []
+
+    class Client:
+        def connect(self, _config):
+            session = SimpleNamespace(is_open=True)
+
+            class Connection:
+                async def __aenter__(self):
+                    return session
+
+                async def __aexit__(self, *_exc):
+                    closed.append(session)
+
+            return Connection()
+
+    client = Client()
+    config = _make_config()
+
+    async with manager.acquire("conversation-1", client, config):
+        pass
+    await asyncio.sleep(0.02)
+    async with manager.acquire("conversation-1", client, config):
+        pass
+    assert not closed
+    await asyncio.sleep(0.09)
+    assert len(closed) == 1
+    assert not manager._connections
+    await manager.async_close_all()
+
+
+async def test_retire_or_close_handles_active_and_idle_without_clearing_flags():
+    manager = LiveSessionManager(idle_timeout=None)
+    closed = []
+
+    class Client:
+        def connect(self, _config):
+            session = SimpleNamespace(is_open=True)
+
+            class Connection:
+                async def __aenter__(self):
+                    return session
+
+                async def __aexit__(self, *_exc):
+                    closed.append(session)
+
+            return Connection()
+
+    hass = SimpleNamespace(async_create_task=lambda coro, name=None: asyncio.create_task(coro))
+    client = Client()
+    config = _make_config()
+
+    async with manager.acquire("conv-active", client, config):
+        manager.request_listen("conv-active")
+        manager.retire_or_close(hass, "conv-active")
+        assert not closed
+    assert len(closed) == 1
+    assert manager.should_continue_conversation("conv-active", only_after_question=True)
+
+    async with manager.acquire("conv-idle", client, config):
+        manager.request_listen("conv-idle")
+    assert len(closed) == 1
+    manager.retire_or_close(hass, "conv-idle")
+    await asyncio.sleep(0.02)
+    assert len(closed) == 2
+    assert manager.should_continue_conversation("conv-idle", only_after_question=True)
+    await manager.async_close_all()
+    assert not manager._listen_requested
+
+
+async def test_turn_store_discards_stale_audio_only_for_same_conversation():
+    from gemini_live.runtime import PipelineTurn, TextStream, TurnStore
+
+    store = TurnStore()
+    text_a = TextStream()
+    text_a.add_chunk("hello A")
+    audio_a = AudioStream()
+    store.add_streaming_audio(text_a, audio_a, conversation_id="conv-a")
+
+    text_b = TextStream()
+    text_b.add_chunk("hello B")
+    audio_b = AudioStream()
+    store.add_streaming_audio(text_b, audio_b, conversation_id="conv-b")
+
+    store.add_voice_turn(
+        PipelineTurn(
+            conversation_id="conv-a",
+            user_text="second A",
+            assistant_text="reply A",
+            audio=b"",
+        )
+    )
+
+    assert audio_a._finished is True
+    assert audio_b._finished is False
+    assert store.take_streaming_audio("hello B") is audio_b

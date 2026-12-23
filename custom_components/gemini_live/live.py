@@ -60,6 +60,7 @@ class LiveEvent:
     input_transcript: str | None = None
     output_transcript: str | None = None
     tool_calls: list[LiveToolCall] = field(default_factory=list)
+    cancelled_tool_call_ids: list[str] = field(default_factory=list)
     turn_complete: bool = False
     # The provider decided that the user said nothing in this turn, e.g. the
     # follow-up window of a continued conversation passed in silence.

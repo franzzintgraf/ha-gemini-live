@@ -296,3 +296,231 @@ async def test_text_normal_close_keeps_partial_response_and_clears_repair(
     assert client.close_count == 1
     assert not manager._connections
     assert not any(record.exc_info for record in caplog.records)
+
+
+async def test_go_away_retires_voice_and_text_sessions():
+    hass = FakeHass()
+    entity, manager, _ = _make_entity(
+        hass, {"api_key": "k", "model": "m", "voice": "v"}, GeminiLiveSTT
+    )
+
+    class GoAwaySession(ScriptedSession):
+        async def send_text(self, _text):
+            pass
+
+        async def receive(self):
+            yield LiveEvent(
+                go_away={"time_left": "10s"},
+                input_transcript="hello",
+                audio=AUDIO_A,
+                output_transcript="Hi",
+                turn_complete=True,
+            )
+
+    voice_client = ScriptedClient(GoAwaySession(support_barge_in=False))
+    _bind_client(entity, voice_client)
+    mic = MicStream()
+    mic.put(MIC_CHUNK)
+    mic.close()
+    result = await asyncio.wait_for(
+        entity._async_run_audio_stream_sdk(
+            _metadata(),
+            mic.chunks(),
+            "k",
+            "m",
+            "v",
+            "",
+            True,
+            False,
+            False,
+            asyncio.Future(),
+            "conv-go-away",
+            None,
+        ),
+        5,
+    )
+    assert result.result == SpeechResultState.SUCCESS
+    assert voice_client.close_count == 1
+    assert not manager._connections
+
+    agent = GeminiLiveConversationAgent(hass, entity.entry)
+    text_client = ScriptedClient(GoAwaySession(support_barge_in=False))
+
+    async def create(_key):
+        return text_client
+
+    async def llm_api(_context):
+        return None, [], "instruction"
+
+    agent._async_create_client = create
+    agent._async_get_llm_api = llm_api
+    reply = await agent._async_process_text_live(
+        "hello",
+        SimpleNamespace(as_llm_context=lambda _: None),
+        "conv-go-away-text",
+    )
+    assert reply == "Hi"
+    assert text_client.close_count == 1
+    assert not manager._connections
+
+
+async def test_cancelled_tool_calls_are_skipped_in_voice_and_text_paths():
+    from gemini_live.live import LiveToolCall
+
+    hass = FakeHass()
+    entity, manager, _ = _make_entity(
+        hass, {"api_key": "k", "model": "m", "voice": "v"}, GeminiLiveSTT
+    )
+
+    class CancelToolSession(ScriptedSession):
+        def __init__(self):
+            super().__init__(support_barge_in=False)
+            self.tool_responses = []
+
+        async def send_text(self, _text):
+            pass
+
+        async def send_tool_responses(self, responses):
+            self.tool_responses.extend(responses)
+
+        async def receive(self):
+            yield LiveEvent(cancelled_tool_call_ids=["cancelled-1"])
+            yield LiveEvent(
+                tool_calls=[
+                    LiveToolCall("keep_listening", "cancelled-1", {}),
+                    LiveToolCall("keep_listening", "active-2", {}),
+                ]
+            )
+            yield LiveEvent(audio=AUDIO_A, output_transcript="Done", turn_complete=True)
+
+    voice_session = CancelToolSession()
+    _bind_client(entity, ScriptedClient(voice_session))
+    mic = MicStream()
+    mic.put(MIC_CHUNK)
+    mic.close()
+    await asyncio.wait_for(
+        entity._async_run_audio_stream_sdk(
+            _metadata(),
+            mic.chunks(),
+            "k",
+            "m",
+            "v",
+            "",
+            True,
+            False,
+            False,
+            asyncio.Future(),
+            "conv-cancel-voice",
+            None,
+        ),
+        5,
+    )
+    assert [r.call_id for r in voice_session.tool_responses] == ["active-2"]
+
+    agent = GeminiLiveConversationAgent(hass, entity.entry)
+    text_session = CancelToolSession()
+
+    async def create(_key):
+        return ScriptedClient(text_session)
+
+    async def llm_api(_context):
+        return None, [], "instruction"
+
+    agent._async_create_client = create
+    agent._async_get_llm_api = llm_api
+    await agent._async_process_text_live(
+        "hello",
+        SimpleNamespace(as_llm_context=lambda _: None),
+        "conv-cancel-text",
+    )
+    assert [r.call_id for r in text_session.tool_responses] == ["active-2"]
+    await manager.async_close_all()
+
+
+async def test_no_speech_detected_retires_session():
+    hass = FakeHass()
+    entity, manager, _ = _make_entity(
+        hass, {"api_key": "k", "model": "m", "voice": "v"}, GeminiLiveSTT
+    )
+
+    class SilenceSession(ScriptedSession):
+        async def receive(self):
+            yield LiveEvent(no_speech=True)
+
+    client = ScriptedClient(SilenceSession(support_barge_in=False))
+    _bind_client(entity, client)
+    mic = MicStream()
+    mic.put(MIC_CHUNK)
+    mic.close()
+    result = await asyncio.wait_for(
+        entity._async_run_audio_stream_sdk(
+            _metadata(),
+            mic.chunks(),
+            "k",
+            "m",
+            "v",
+            "",
+            True,
+            False,
+            False,
+            asyncio.Future(),
+            "conv-silence",
+            None,
+        ),
+        5,
+    )
+    assert result.result == SpeechResultState.SUCCESS
+    assert result.text is None
+    assert client.close_count == 1
+    assert not manager._connections
+
+
+async def test_text_path_honors_configured_response_timeout_as_inactivity():
+    from gemini_live.const import CONF_RESPONSE_TIMEOUT
+
+    hass = FakeHass()
+    stt, manager, _ = _make_entity(
+        hass,
+        {"api_key": "k", "model": "m", "voice": "v", CONF_RESPONSE_TIMEOUT: 0.08},
+        GeminiLiveSTT,
+    )
+    agent = GeminiLiveConversationAgent(hass, stt.entry)
+
+    class SlowActiveSession(ScriptedSession):
+        async def send_text(self, _text):
+            pass
+
+        async def receive(self):
+            for _ in range(3):
+                await asyncio.sleep(0.05)
+                yield LiveEvent(output_transcript="tick ")
+            yield LiveEvent(turn_complete=True)
+
+    client = ScriptedClient(SlowActiveSession(support_barge_in=False))
+
+    async def create(_key):
+        return client
+
+    async def llm_api(_context):
+        return None, [], "instruction"
+
+    agent._async_create_client = create
+    agent._async_get_llm_api = llm_api
+    result = await agent._async_process_text_live(
+        "hello",
+        SimpleNamespace(as_llm_context=lambda _: None),
+        "conv-timeout",
+    )
+    assert result == "tick tick tick "
+    await manager.async_close_all()
+
+
+def test_set_detailed_logging_restores_notset_when_disabled():
+    import logging
+    from gemini_live.utils import set_detailed_logging
+
+    logger = logging.getLogger("custom_components.gemini_live")
+    set_detailed_logging(True)
+    assert logger.level == logging.DEBUG
+    set_detailed_logging(False)
+    assert logger.level == logging.NOTSET

@@ -32,6 +32,10 @@ AUDIO_STREAM_MAX_BUFFER_BYTES = 6400
 # close, so it must be bounded or the next question hangs indefinitely.
 SESSION_CLOSE_TIMEOUT = 3.0
 
+# Close idle live-model sessions before Gemini Live's 120-second server-side
+# client inactivity timeout terminates them with 409 ABORTED / WS 1008.
+SESSION_IDLE_TIMEOUT = 90.0
+
 
 @dataclass(slots=True)
 class PipelineTurn:
@@ -211,12 +215,16 @@ class TurnStore:
     def __init__(self) -> None:
         """Initialize the turn store."""
         self._voice_turns: deque[PipelineTurn] = deque(maxlen=100)
-        self._audio: deque[tuple[str, bytes | AudioStream]] = deque(maxlen=100)
-        self._streaming_audio: deque[tuple[TextStream, AudioStream]] = deque(maxlen=100)
+        self._audio: deque[tuple[str | None, str, bytes | AudioStream]] = deque(
+            maxlen=100
+        )
+        self._streaming_audio: deque[tuple[str | None, TextStream, AudioStream]] = (
+            deque(maxlen=100)
+        )
 
     def add_voice_turn(self, turn: PipelineTurn) -> None:
         """Store a voice turn for the conversation stage."""
-        self._discard_stale_voice_audio()
+        self._discard_stale_voice_audio(turn.conversation_id)
         self._voice_turns = deque(
             (
                 existing_turn
@@ -227,22 +235,27 @@ class TurnStore:
         )
         self._voice_turns.append(turn)
 
-    def _discard_stale_voice_audio(self) -> None:
-        """Discard unconsumed audio left by an earlier voice pipeline turn."""
-        for _text, audio in self._audio:
-            if isinstance(audio, AudioStream):
-                audio.finish()
-        for _text_stream, audio_stream in self._streaming_audio:
-            audio_stream.finish()
-        self._audio = deque(
-            (
-                (text, audio)
-                for text, audio in self._audio
-                if not isinstance(audio, AudioStream)
-            ),
-            maxlen=100,
+    def _discard_stale_voice_audio(self, conversation_id: str) -> None:
+        """Discard unconsumed audio left by an earlier voice turn in the same conversation."""
+        remaining_audio: deque[tuple[str | None, str, bytes | AudioStream]] = deque(
+            maxlen=100
         )
-        self._streaming_audio.clear()
+        for entry_conv_id, text, audio in self._audio:
+            if entry_conv_id == conversation_id and isinstance(audio, AudioStream):
+                audio.finish()
+                continue
+            remaining_audio.append((entry_conv_id, text, audio))
+        self._audio = remaining_audio
+
+        remaining_streaming: deque[tuple[str | None, TextStream, AudioStream]] = deque(
+            maxlen=100
+        )
+        for entry_conv_id, text_stream, audio_stream in self._streaming_audio:
+            if entry_conv_id == conversation_id:
+                audio_stream.finish()
+                continue
+            remaining_streaming.append((entry_conv_id, text_stream, audio_stream))
+        self._streaming_audio = remaining_streaming
 
     def take_voice_turn(
         self,
@@ -258,22 +271,32 @@ class TurnStore:
                 return turn
         return None
 
-    def add_audio(self, assistant_text: str, audio: bytes | AudioStream) -> None:
+    def add_audio(
+        self,
+        assistant_text: str,
+        audio: bytes | AudioStream,
+        conversation_id: str | None = None,
+    ) -> None:
         """Store one response's audio for the TTS stage."""
         if audio:
-            self._audio.append((assistant_text, audio))
+            self._audio.append((conversation_id, assistant_text, audio))
 
     def take_audio(self, assistant_text: str) -> bytes | AudioStream | None:
         """Take the oldest audio response matching the TTS message."""
-        for index, (text, audio) in enumerate(self._audio):
+        for index, (_conv_id, text, audio) in enumerate(self._audio):
             if text == assistant_text:
                 del self._audio[index]
                 return audio
         return None
 
-    def add_streaming_audio(self, text: TextStream, audio: AudioStream) -> None:
+    def add_streaming_audio(
+        self,
+        text: TextStream,
+        audio: AudioStream,
+        conversation_id: str | None = None,
+    ) -> None:
         """Store audio waiting for Home Assistant's streaming TTS input."""
-        self._streaming_audio.append((text, audio))
+        self._streaming_audio.append((conversation_id, text, audio))
         _LOGGER.debug(
             "Queued streaming audio for transcript prefix %r",
             text.text[:80],
@@ -281,7 +304,9 @@ class TurnStore:
 
     def take_streaming_audio(self, initial_text: str) -> AudioStream | None:
         """Take streaming audio whose transcript matches the TTS input."""
-        for index, (text_stream, audio_stream) in enumerate(self._streaming_audio):
+        for index, (_conv_id, text_stream, audio_stream) in enumerate(
+            self._streaming_audio
+        ):
             transcript = text_stream.text
             if transcript and (
                 transcript.startswith(initial_text)
@@ -313,8 +338,9 @@ class _LiveConnection:
 class LiveSessionManager:
     """Own one live-model connection per Home Assistant conversation."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, idle_timeout: float | None = SESSION_IDLE_TIMEOUT) -> None:
         """Initialize the manager."""
+        self._idle_timeout = idle_timeout
         self._connections: dict[str, _LiveConnection] = {}
         self._completed_conversations: set[str] = set()
         self._sessions_to_retire: set[str] = set()
@@ -325,6 +351,8 @@ class LiveSessionManager:
         self._cleanup_registered: set[str] = set()
         self._active_turn_tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancel_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._idle_timers: dict[str, asyncio.TimerHandle] = {}
+        self._idle_close_tasks: dict[str, asyncio.Task[Any]] = {}
 
     @asynccontextmanager
     async def acquire(
@@ -337,6 +365,7 @@ class LiveSessionManager:
         signature = self._config_signature(config)
         conversation_lock = self._lock_for(conversation_id)
         async with conversation_lock:
+            self._cancel_idle_timer(conversation_id)
             connection = self._connections.get(conversation_id)
             if connection and (
                 connection.config_signature != signature
@@ -384,13 +413,27 @@ class LiveSessionManager:
                 ):
                     await self._async_close(conversation_id, connection)
                     self._sessions_to_retire.discard(conversation_id)
+                elif self._connections.get(conversation_id) is connection:
+                    self._schedule_idle_close(conversation_id, connection)
 
     async def async_close_all(self) -> None:
         """Close every open Live connection."""
+        for timer in list(self._idle_timers.values()):
+            timer.cancel()
+        self._idle_timers.clear()
+        idle_tasks = list(self._idle_close_tasks.values())
+        self._idle_close_tasks.clear()
+        for task in idle_tasks:
+            if not task.done():
+                task.cancel()
+        if idle_tasks:
+            await asyncio.gather(*idle_tasks, return_exceptions=True)
         for conversation_id, connection in list(self._connections.items()):
             await self._async_close(conversation_id, connection)
         self._completed_conversations.clear()
         self._sessions_to_retire.clear()
+        self._listen_requested.clear()
+        self._cleanup_registered.clear()
 
     def complete_conversation(self, conversation_id: str) -> None:
         """Mark a conversation complete and retire its session after the turn."""
@@ -399,6 +442,79 @@ class LiveSessionManager:
     def retire_session(self, conversation_id: str) -> None:
         """Retire a failed session without ending the HA conversation."""
         self._sessions_to_retire.add(conversation_id)
+
+    def retire_or_close(self, hass: HomeAssistant, conversation_id: str) -> None:
+        """Retire an active turn's session or close an idle one without clearing flags."""
+        if conversation_id in self._active_turn_tasks:
+            self.retire_session(conversation_id)
+            return
+        connection = self._connections.get(conversation_id)
+        if connection is None:
+            return
+        self._cancel_idle_timer(conversation_id)
+        task = hass.async_create_task(
+            self._async_close_if_idle(conversation_id, connection),
+            f"close finished live-model conversation {conversation_id}",
+        )
+        self._idle_close_tasks[conversation_id] = task
+
+        def close_done(completed_task: asyncio.Task[Any]) -> None:
+            if self._idle_close_tasks.get(conversation_id) is completed_task:
+                self._idle_close_tasks.pop(conversation_id, None)
+
+        task.add_done_callback(close_done)
+
+    def _cancel_idle_timer(self, conversation_id: str) -> None:
+        """Cancel any scheduled idle close timer for a conversation."""
+        if timer := self._idle_timers.pop(conversation_id, None):
+            timer.cancel()
+
+    def _schedule_idle_close(
+        self, conversation_id: str, connection: _LiveConnection
+    ) -> None:
+        """Schedule closing an idle connection before the provider times it out."""
+        if self._idle_timeout is None or self._idle_timeout <= 0:
+            return
+        self._cancel_idle_timer(conversation_id)
+        loop = asyncio.get_running_loop()
+
+        def trigger_idle_close() -> None:
+            self._idle_timers.pop(conversation_id, None)
+            if (
+                self._connections.get(conversation_id) is not connection
+                or conversation_id in self._active_turn_tasks
+            ):
+                return
+            task = loop.create_task(
+                self._async_close_if_idle(conversation_id, connection),
+                name=f"idle close live-model conversation {conversation_id}",
+            )
+            self._idle_close_tasks[conversation_id] = task
+
+            def close_done(completed_task: asyncio.Task[Any]) -> None:
+                if self._idle_close_tasks.get(conversation_id) is completed_task:
+                    self._idle_close_tasks.pop(conversation_id, None)
+
+            task.add_done_callback(close_done)
+
+        self._idle_timers[conversation_id] = loop.call_later(
+            self._idle_timeout, trigger_idle_close
+        )
+
+    async def _async_close_if_idle(
+        self, conversation_id: str, connection: _LiveConnection
+    ) -> None:
+        """Close the given connection only if it is still active and idle."""
+        async with self._lock_for(conversation_id):
+            if (
+                self._connections.get(conversation_id) is connection
+                and conversation_id not in self._active_turn_tasks
+            ):
+                _LOGGER.debug(
+                    "Closing idle live-model session for conversation %s",
+                    conversation_id,
+                )
+                await self._async_close(conversation_id, connection)
 
     def set_turn_complete(self, conversation_id: str, complete: bool = True) -> None:
         """Track whether the provider is idle and safe to reuse after cancellation."""
@@ -497,7 +613,9 @@ class LiveSessionManager:
 
     async def async_close(self, conversation_id: str) -> None:
         """Close one conversation's Live connection and discard its state."""
+        self._cancel_idle_timer(conversation_id)
         async with self._lock_for(conversation_id):
+            self._cancel_idle_timer(conversation_id)
             connection = self._connections.get(conversation_id)
             if connection is not None:
                 await self._async_close(conversation_id, connection)

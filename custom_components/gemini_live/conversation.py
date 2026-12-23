@@ -15,7 +15,11 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.intent import IntentResponse
 
-from .gemini import GeminiLiveClient, async_create_gemini_client
+from .gemini import (
+    GeminiLiveClient,
+    async_create_gemini_client,
+    async_get_or_create_gemini_client,
+)
 from .live import LiveConfig, LiveTool, LiveToolResponse
 from .const import (
     CONF_API_KEY,
@@ -25,6 +29,7 @@ from .const import (
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_MODEL,
     CONF_PROVIDER,
+    CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
     CONF_SYSTEM_INSTRUCTION,
     CONF_THINKING_LEVEL,
@@ -35,6 +40,7 @@ from .const import (
     CONF_SPEECH_LANGUAGE,
     CONF_USE_EXTENDED_VOICES,
     DEFAULT_AFFECTIVE_DIALOG,
+    DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_THINKING_LEVEL,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
@@ -355,9 +361,12 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         sound_responses_enabled = bool(
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
+        response_inactivity_timeout = float(
+            config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
+        )
         native_audio_model = "native-audio" in (model or "")
 
-        _LOGGER.warning(
+        _LOGGER.debug(
             "[turn=%s] conversation text path start model=%s voice=%s tools=%d text=%r",
             turn_id,
             model,
@@ -367,6 +376,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         )
 
         session = None
+        cancelled_tool_call_ids: set[str] = set()
         try:
             client = await self._async_create_client(api_key)
             async with session_manager.acquire(
@@ -377,14 +387,47 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 _clear_api_issues(self.hass, self.entry, self.integration_domain)
                 await session.send_text(user_text)
 
-                async with asyncio.timeout(30):
+                def _extend_timeout(cm: asyncio.Timeout) -> None:
+                    cm.reschedule(
+                        asyncio.get_running_loop().time() + response_inactivity_timeout
+                    )
+
+                async with asyncio.timeout(response_inactivity_timeout) as timeout_cm:
                     async for response in session.receive():
+                        _extend_timeout(timeout_cm)
+                        if response.go_away:
+                            _LOGGER.warning(
+                                "[turn=%s] Gemini go_away=%s; retiring session",
+                                turn_id,
+                                response.go_away,
+                            )
+                            session_manager.retire_session(conversation_id)
+                        if response.cancelled_tool_call_ids:
+                            cancelled_tool_call_ids.update(
+                                response.cancelled_tool_call_ids
+                            )
+                            _LOGGER.debug(
+                                "[turn=%s] tool calls cancelled by provider: %s",
+                                turn_id,
+                                response.cancelled_tool_call_ids,
+                            )
                         if response.tool_calls:
                             function_responses = []
                             for call in response.tool_calls:
                                 tool_name = call.name or ""
                                 tool_args = call.arguments
                                 call_id = call.call_id
+                                if (
+                                    call_id is not None
+                                    and call_id in cancelled_tool_call_ids
+                                ):
+                                    _LOGGER.debug(
+                                        "[turn=%s] skipping cancelled tool call name=%s id=%s",
+                                        turn_id,
+                                        tool_name,
+                                        call_id,
+                                    )
+                                    continue
                                 _LOGGER.debug(
                                     "[turn=%s] LLM tool call name=%s id=%s arguments=%r",
                                     turn_id,
@@ -430,6 +473,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                             )
                                             wav_data = pcm_to_wav(pcm, 16000)
                                 elif llm_api is not None:
+                                    _extend_timeout(timeout_cm)
                                     try:
                                         tool_result = await llm_api.async_call_tool(
                                             llm.ToolInput(
@@ -442,6 +486,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                             "Tool %s failed: %s", tool_name, err
                                         )
                                         tool_result = {"error": str(err)}
+                                    _extend_timeout(timeout_cm)
                                 else:
                                     tool_result = {"error": "HA LLM API not available"}
                                 tool_result = _validate_tool_results(tool_result)
@@ -454,12 +499,31 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                     tool_result,
                                 )
 
+                                if (
+                                    call_id is not None
+                                    and call_id in cancelled_tool_call_ids
+                                ):
+                                    _LOGGER.debug(
+                                        "[turn=%s] dropping cancelled tool response name=%s id=%s",
+                                        turn_id,
+                                        tool_name,
+                                        call_id,
+                                    )
+                                    continue
+
                                 function_responses.append(
                                     LiveToolResponse(tool_name, call_id, tool_result)
                                 )
 
+                            function_responses = [
+                                resp
+                                for resp in function_responses
+                                if resp.call_id is None
+                                or resp.call_id not in cancelled_tool_call_ids
+                            ]
                             if function_responses:
                                 await session.send_tool_responses(function_responses)
+                                _extend_timeout(timeout_cm)
 
                         if response.text and not sound_selected:
                             text_response_parts.append(response.text)
@@ -532,9 +596,11 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         if audio_response_chunks and not sound_selected:
             wav_data = pcm_to_wav(b"".join(audio_response_chunks), 24000)
 
-        turn_store.add_audio(assistant_text, wav_data)
+        turn_store.add_audio(
+            assistant_text, wav_data, conversation_id=conversation_id
+        )
 
-        _LOGGER.warning(
+        _LOGGER.debug(
             "[turn=%s] conversation text path complete text_chars=%d audio_chunks=%d wav_bytes=%d elapsed=%.3fs",
             turn_id,
             len(assistant_text),
@@ -580,6 +646,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 turn_store.add_streaming_audio(
                     voice_turn.assistant_text_stream,
                     voice_turn.audio,
+                    conversation_id=conversation_id,
                 )
 
                 async def transcript_deltas():
@@ -602,7 +669,11 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 )
             else:
                 assistant_text = fallback_assistant_text
-                turn_store.add_audio(assistant_text, voice_turn.audio)
+                turn_store.add_audio(
+                    assistant_text,
+                    voice_turn.audio,
+                    conversation_id=conversation_id,
+                )
                 chat_log.async_add_assistant_content_without_tools(
                     conversation.AssistantContent(
                         agent_id=self.entity_id,
@@ -632,17 +703,19 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         intent_response = IntentResponse(language=language)
         intent_response.async_set_speech(assistant_text)
 
+        continue_conversation = session_manager.should_continue_conversation(
+            conversation_id,
+            only_after_question=follow_up_only_after_question(
+                {**self.entry.data, **self.entry.options}
+            ),
+        )
+        if voice_turn is not None and not continue_conversation:
+            session_manager.retire_or_close(self.hass, conversation_id)
+
         return conversation.ConversationResult(
             response=intent_response,
             conversation_id=conversation_id,
-            continue_conversation=(
-                session_manager.should_continue_conversation(
-                    conversation_id,
-                    only_after_question=follow_up_only_after_question(
-                        {**self.entry.data, **self.entry.options}
-                    ),
-                )
-            ),
+            continue_conversation=continue_conversation,
         )
 
 
@@ -663,8 +736,11 @@ class GeminiLiveConversationAgent(LiveModelConversationAgent):
                 CONF_AFFECTIVE_DIALOG, DEFAULT_AFFECTIVE_DIALOG
             )
         )
-        return await async_create_gemini_client(
-            self.hass, api_key, affective_dialog=affective_dialog
+        entry_data = self.hass.data.get(self.integration_domain, {}).get(
+            self.entry.entry_id
+        )
+        return await async_get_or_create_gemini_client(
+            self.hass, entry_data, api_key, affective_dialog=affective_dialog
         )
 
 

@@ -134,7 +134,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
         """Retrieve the cached audio response from hass.data."""
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
         audio = entry_data[self.turn_store_key].take_audio(message)
-        _LOGGER.warning(
+        _LOGGER.debug(
             "TTS: async_get_tts_audio called | message=%r | matched_audio=%s",
             message[:80] if message else "(none)",
             len(audio) if isinstance(audio, bytes) else type(audio).__name__,
@@ -184,8 +184,13 @@ class GeminiLiveTTS(TextToSpeechEntity):
             if isinstance(audio, AudioStream):
 
                 async def drain_message_stream() -> None:
-                    async for _chunk in request.message_gen:
-                        pass
+                    try:
+                        async for _chunk in request.message_gen:
+                            pass
+                    except Exception:  # noqa: BLE001
+                        _LOGGER.debug(
+                            "TTS message drain stopped early", exc_info=True
+                        )
 
                 drain_task = asyncio.create_task(drain_message_stream())
                 unsubscribe_interrupt = None
@@ -225,7 +230,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
                 return
             yield buffered_audio
 
-        _LOGGER.warning(
+        _LOGGER.debug(
             "TTS: async_stream_tts_audio called | message=%r | streaming=%s",
             message[:80] if message else "(none)",
             isinstance(audio, AudioStream),

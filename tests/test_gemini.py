@@ -3,7 +3,7 @@
 import asyncio
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from google.genai import types
@@ -247,7 +247,7 @@ def test_gemini_config_omits_empty_top_level_parameters_but_keeps_nested_placeho
     assert play_sound_decl["name"] == "play_sound"
     assert "parameters" not in play_sound_decl
 
-    nested_decl = config["tools"][1]["function_declarations"][0]
+    nested_decl = config["tools"][0]["function_declarations"][1]
     assert nested_decl["parameters"] == {
         "type": "OBJECT",
         "properties": {
@@ -335,18 +335,19 @@ def test_gemini_speech_locale_is_optional_and_gated_by_model():
 
 
 async def test_gemini_voice_catalog_fetches_all_prebuilt_pages(monkeypatch):
-    client = SimpleNamespace(aio=AsyncMock(), close=lambda: None)
+    close_mock = MagicMock()
     voice = SimpleNamespace(
         id="en-gb-storyteller-4", display_name="Storyteller", language_code="en-GB"
     )
-    voice_list = AsyncMock(
+    voice_list = MagicMock(
         side_effect=[
             SimpleNamespace(voices=[], next_page_token="next"),
             SimpleNamespace(voices=[voice], next_page_token=None),
         ]
     )
-    client.aio.__aenter__.return_value = SimpleNamespace(
-        voices=SimpleNamespace(list=voice_list)
+    client = SimpleNamespace(
+        voices=SimpleNamespace(list=voice_list),
+        close=close_mock,
     )
     monkeypatch.setattr("google.genai.Client", lambda **kwargs: client)
     hass = SimpleNamespace(async_add_executor_job=AsyncMock(side_effect=lambda job: job()))
@@ -354,10 +355,11 @@ async def test_gemini_voice_catalog_fetches_all_prebuilt_pages(monkeypatch):
     assert await async_list_gemini_voices(hass, "key") == [
         GeminiVoice("en-gb-storyteller-4", "Storyteller", "en-GB")
     ]
-    assert voice_list.await_args_list == [
+    assert voice_list.call_args_list == [
         call(type_=["prebuilt"], page_size=1000, page_token=None),
         call(type_=["prebuilt"], page_size=1000, page_token="next"),
     ]
+    close_mock.assert_called_once()
 
 
 def test_gemini_config_search_grounding_combines_with_function_tools():
@@ -676,3 +678,212 @@ async def test_barge_in_listener_waits_after_normal_completion_and_can_be_cancel
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert task.cancelled()
+
+
+async def test_gemini_thought_parts_are_ignored():
+    parts = [
+        SimpleNamespace(text="internal reasoning", thought=True, inline_data=None),
+        SimpleNamespace(text="spoken reply", thought=False, inline_data=None),
+        SimpleNamespace(text="plain text", inline_data=None),
+    ]
+    session = GeminiLiveSession(
+        _FakeSDKSession(
+            [_sdk_response(_server_content(model_turn=SimpleNamespace(parts=parts)))]
+        )
+    )
+
+    events = await _collect(session)
+
+    assert events == [LiveEvent(text="spoken reply"), LiveEvent(text="plain text")]
+
+
+async def test_gemini_top_level_idle_without_server_content_completes_turn():
+    sdk_session = _TurnBoundedFakeSDKSession(
+        [
+            [
+                _sdk_response(
+                    _server_content(turn_complete=True, interaction_status="IN_PROGRESS")
+                )
+            ],
+            [_sdk_response(None, interaction_status="IDLE")],
+        ]
+    )
+    client = GeminiLiveClient(_FakeSDKClient(sdk_session))
+    async with client.connect(_make_config(model="gemini-4-live", thinking_level="low")) as session:
+        events = await _collect(session)
+
+    assert events == [LiveEvent(turn_complete=True)]
+
+
+async def test_gemini_tool_call_cancellation_event_is_normalized():
+    session = GeminiLiveSession(
+        _FakeSDKSession(
+            [
+                _sdk_response(
+                    None,
+                    tool_call_cancellation=SimpleNamespace(ids=["call-1", "call-2"]),
+                )
+            ]
+        )
+    )
+
+    events = await _collect(session)
+
+    assert events == [LiveEvent(cancelled_tool_call_ids=["call-1", "call-2"])]
+
+
+def test_gemini_escape_decode_handles_valid_and_invalid_escapes():
+    from gemini_live.gemini import _escape_decode
+
+    assert _escape_decode("Küche") == "Küche"
+    assert _escape_decode(r"line1\nline2") == "line1\nline2"
+    assert _escape_decode(r"quote \"hi\" and \u00fc") == 'quote "hi" and ü'
+    assert _escape_decode(r"bad\xZZ") == r"bad\xZZ"
+    assert _escape_decode("trailing\\") == "trailing\\"
+    assert _escape_decode([{"k": r"a\tb"}]) == [{"k": "a\tb"}]
+
+
+def test_gemini_schema_handles_list_type_and_union_keywords():
+    from gemini_live.gemini import _gemini_schema
+
+    assert _gemini_schema({"type": ["string", "null"], "format": "date-time"}) == {
+        "type": "STRING",
+        "nullable": True,
+        "format": "date-time",
+    }
+    assert _gemini_schema(
+        {"anyOf": [{"type": "integer", "format": "int32"}, {"type": "null"}]}
+    ) == {"type": "INTEGER", "format": "int32", "nullable": True}
+    assert _gemini_schema(
+        {"oneOf": [{"type": "boolean"}, {"type": "null"}]}
+    ) == {"type": "BOOLEAN", "nullable": True}
+
+
+def test_gemini_schema_handles_hass_start_timer_anyof_required():
+    from gemini_live.gemini import _gemini_schema
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "hours": {"type": "integer"},
+            "minutes": {"type": "integer"},
+            "name": {"type": "string"},
+        },
+        "anyOf": [{"required": ["hours"]}, {"required": ["minutes"]}],
+    }
+    result = _gemini_schema(schema, top_level=True)
+
+    assert result == {
+        "type": "OBJECT",
+        "properties": {
+            "hours": {"type": "INTEGER"},
+            "minutes": {"type": "INTEGER"},
+            "name": {"type": "STRING"},
+        },
+    }
+    assert "required" not in result
+
+
+def test_gemini_schema_merges_top_level_object_union():
+    from gemini_live.gemini import _gemini_schema
+
+    schema = {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"hours": {"type": "integer"}},
+                "required": ["hours"],
+            },
+            {
+                "type": "object",
+                "properties": {"minutes": {"type": "integer"}},
+                "required": ["minutes"],
+            },
+        ]
+    }
+    result = _gemini_schema(schema, top_level=True)
+
+    assert result == {
+        "type": "OBJECT",
+        "properties": {
+            "hours": {"type": "INTEGER"},
+            "minutes": {"type": "INTEGER"},
+        },
+    }
+    assert "required" not in result
+
+
+def test_gemini_schema_strips_required_from_non_object_and_unknown_properties():
+    from gemini_live.gemini import _gemini_schema
+
+    assert _gemini_schema({"type": "string", "required": ["foo"]}) == {
+        "type": "STRING"
+    }
+    assert _gemini_schema(
+        {
+            "type": "object",
+            "properties": {"present": {"type": "string"}},
+            "required": ["present", "missing"],
+        }
+    ) == {
+        "type": "OBJECT",
+        "properties": {"present": {"type": "STRING"}},
+        "required": ["present"],
+    }
+
+
+async def test_gemini_client_async_close_and_cache_reuse(monkeypatch):
+    from gemini_live.const import GEMINI_CLIENT_KEY
+    from gemini_live.gemini import async_get_or_create_gemini_client
+
+    created = []
+
+    class _FakeHttpOptions:
+        def __init__(self, api_version=None):
+            self.api_version = api_version
+
+    class _FakeAio:
+        def __init__(self):
+            self.aclose = AsyncMock()
+
+    class _FakeClient:
+        def __init__(self, api_key=None, http_options=None):
+            self.api_key = api_key
+            self.http_options = http_options
+            self.aio = _FakeAio()
+            self.close_calls = 0
+            created.append(self)
+
+        def close(self):
+            self.close_calls += 1
+
+    class _FakeGenaiModule:
+        types = SimpleNamespace(HttpOptions=_FakeHttpOptions)
+        Client = _FakeClient
+
+    monkeypatch.setitem(
+        sys.modules, "google", SimpleNamespace(genai=_FakeGenaiModule)
+    )
+    monkeypatch.setitem(sys.modules, "google.genai", _FakeGenaiModule)
+
+    class _Hass:
+        async def async_add_executor_job(self, func):
+            return func()
+
+    hass = _Hass()
+    entry_data = {}
+    first = await async_get_or_create_gemini_client(hass, entry_data, "key-1", False)
+    reused = await async_get_or_create_gemini_client(hass, entry_data, "key-1", False)
+    assert first is reused
+    assert len(created) == 1
+
+    replaced = await async_get_or_create_gemini_client(hass, entry_data, "key-2", False)
+    assert replaced is not first
+    assert len(created) == 2
+    created[0].aio.aclose.assert_awaited_once()
+    assert created[0].close_calls == 1
+
+    await replaced.async_close(hass)
+    created[1].aio.aclose.assert_awaited_once()
+    assert created[1].close_calls == 1
+    assert entry_data[GEMINI_CLIENT_KEY][1] is replaced

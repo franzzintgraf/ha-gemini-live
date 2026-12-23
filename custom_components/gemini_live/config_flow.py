@@ -678,7 +678,6 @@ class _GeminiSpeechFlow:
                 {"provider": "Google Gemini"} if step_id == "provider" else None
             ),
         )
-        return None
 
 
 async def _async_elevenlabs_step(

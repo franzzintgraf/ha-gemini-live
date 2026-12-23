@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import codecs
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+import json
+import re
 from typing import Any
 
 from .const import (
@@ -15,6 +16,7 @@ from .const import (
     EXTENDED_THINKING_MODEL,
     EXTENDED_VOICES_MODELS,
     GEMINI_4_LIVE_MODEL,
+    GEMINI_CLIENT_KEY,
     GEMINI_LIVE_1_MODEL,
     MINIMAL_THINKING_MODELS,
     SPEECH_LANGUAGE_MODELS,
@@ -22,6 +24,8 @@ from .const import (
     supports_affective_dialog,
 )
 from .live import LiveConfig, LiveEvent, LiveTool, LiveToolCall, LiveToolResponse
+
+_JSON_ESCAPE_RE = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})')
 
 _SUPPORTED_SCHEMA_KEYS = {
     "type",
@@ -66,10 +70,37 @@ async def async_create_gemini_client(
         # default versions reject it with "Request contains an invalid
         # argument" (websocket close 1007).
         http_options = types.HttpOptions(api_version="v1beta")
-    client = await hass.async_add_executor_job(
-        lambda: genai.Client(api_key=api_key, http_options=http_options)
-    )
+
+    def _create_client() -> Any:
+        return genai.Client(api_key=api_key, http_options=http_options)
+
+    client = await hass.async_add_executor_job(_create_client)
     return GeminiLiveClient(client)
+
+
+async def async_get_or_create_gemini_client(
+    hass: Any,
+    entry_data: dict[str, Any] | None,
+    api_key: str,
+    affective_dialog: bool = False,
+) -> GeminiLiveClient:
+    """Reuse a cached Gemini client per config entry, replacing it if settings change."""
+    if entry_data is None:
+        return await async_create_gemini_client(
+            hass, api_key, affective_dialog=affective_dialog
+        )
+    cache_key = (api_key, affective_dialog)
+    cached = entry_data.get(GEMINI_CLIENT_KEY)
+    if cached is not None:
+        cached_key, cached_client = cached
+        if cached_key == cache_key:
+            return cached_client
+        await cached_client.async_close(hass)
+    client = await async_create_gemini_client(
+        hass, api_key, affective_dialog=affective_dialog
+    )
+    entry_data[GEMINI_CLIENT_KEY] = (cache_key, client)
+    return client
 
 
 @dataclass(frozen=True)
@@ -93,15 +124,16 @@ async def async_list_gemini_voices(hass: Any, api_key: str) -> list[GeminiVoice]
     """Fetch all pages of prebuilt voices with the configured Gemini key."""
     from google import genai  # noqa: PLC0415
 
-    client = await hass.async_add_executor_job(
-        lambda: genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
-    )
-    voices: dict[str, GeminiVoice] = {}
-    page_token = None
-    try:
-        async with client.aio as api, asyncio.timeout(15):
+    def _fetch_voices() -> list[GeminiVoice]:
+        client = genai.Client(
+            api_key=api_key,
+            http_options={"api_version": "v1beta", "timeout": 15_000},
+        )
+        voices: dict[str, GeminiVoice] = {}
+        page_token = None
+        try:
             while True:
-                page = await api.voices.list(
+                page = client.voices.list(
                     type_=["prebuilt"], page_size=1000, page_token=page_token
                 )
                 for voice in page.voices or []:
@@ -114,9 +146,14 @@ async def async_list_gemini_voices(hass: Any, api_key: str) -> list[GeminiVoice]
                 page_token = page.next_page_token
                 if not page_token:
                     break
-    finally:
-        await hass.async_add_executor_job(client.close)
-    return sorted(voices.values(), key=lambda voice: (voice.name.casefold(), voice.id))
+        finally:
+            client.close()
+        return sorted(
+            voices.values(), key=lambda voice: (voice.name.casefold(), voice.id)
+        )
+
+    async with asyncio.timeout(15):
+        return await hass.async_add_executor_job(_fetch_voices)
 
 
 class GeminiLiveClient:
@@ -127,6 +164,22 @@ class GeminiLiveClient:
 
     def connect(self, config: LiveConfig) -> _GeminiConnect:
         return _GeminiConnect(self._client, config)
+
+    async def async_close(self, hass: Any) -> None:
+        """Close the underlying SDK client's async and sync transports."""
+        aio_client = getattr(self._client, "aio", None)
+        aclose = getattr(aio_client, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001
+                pass
+        close = getattr(self._client, "close", None)
+        if callable(close):
+            try:
+                await hass.async_add_executor_job(close)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class _GeminiConnect:
@@ -275,11 +328,15 @@ class GeminiLiveSession:
                         ]
                     )
 
+                cancellation = getattr(response, "tool_call_cancellation", None)
+                if cancellation and (ids := getattr(cancellation, "ids", None)):
+                    yield LiveEvent(cancelled_tool_call_ids=list(ids))
+
                 content = response.server_content
                 if content:
                     if content.model_turn:
                         for part in content.model_turn.parts or []:
-                            if part.text:
+                            if part.text and not getattr(part, "thought", False):
                                 yield LiveEvent(text=part.text)
                             if part.inline_data and part.inline_data.data:
                                 yield LiveEvent(audio=part.inline_data.data)
@@ -316,6 +373,8 @@ class GeminiLiveSession:
                             interrupted=interrupted,
                             turn_complete=terminal_turn,
                         )
+                elif became_idle:
+                    yield LiveEvent(turn_complete=True)
 
                 if response.go_away or response.session_resumption_update:
                     yield LiveEvent(
@@ -396,9 +455,12 @@ def _gemini_config(config: LiveConfig) -> dict[str, Any]:
             if "thinking_config" in result
             else "BLOCKING" if _uses_async_function_calling(config.model) else None
         )
-        result.setdefault("tools", []).extend(
-            {"function_declarations": [_gemini_tool(tool, behavior)]}
-            for tool in config.tools
+        result.setdefault("tools", []).append(
+            {
+                "function_declarations": [
+                    _gemini_tool(tool, behavior) for tool in config.tools
+                ]
+            }
         )
     return result
 
@@ -434,28 +496,142 @@ def _interaction_status(response: Any) -> str | None:
 def _gemini_schema(
     schema: dict[str, Any], *, top_level: bool = False
 ) -> dict[str, Any]:
-    if subschemas := schema.get("allOf"):
-        for subschema in subschemas:
-            if "type" in subschema:
-                return _gemini_schema(subschema, top_level=top_level)
-        return _gemini_schema(subschemas[0], top_level=top_level)
+    raw_type = schema.get("type")
+    has_object_fields = (
+        raw_type == "object"
+        or "properties" in schema
+        or (isinstance(raw_type, list) and "object" in raw_type)
+    )
+    has_combinators = any(schema.get(k) for k in ("allOf", "anyOf", "oneOf"))
 
-    result: dict[str, Any] = {}
+    if has_combinators and (top_level or has_object_fields):
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        seen_required: set[str] = set()
+
+        def _merge_object(node: dict[str, Any], *, include_required: bool) -> None:
+            if isinstance(node.get("properties"), dict):
+                properties.update(node["properties"])
+            if include_required and isinstance(node.get("required"), list):
+                for name in node["required"]:
+                    if isinstance(name, str) and name not in seen_required:
+                        seen_required.add(name)
+                        required.append(name)
+            for sub in node.get("allOf") or ():
+                if isinstance(sub, dict):
+                    _merge_object(sub, include_required=include_required)
+            for comb in ("anyOf", "oneOf"):
+                for sub in node.get(comb) or ():
+                    if isinstance(sub, dict):
+                        _merge_object(sub, include_required=False)
+
+        _merge_object(schema, include_required=True)
+        converted_properties = {
+            name: _gemini_schema(item) for name, item in properties.items()
+        }
+        if not converted_properties:
+            if top_level:
+                return {}
+            return {
+                "type": "OBJECT",
+                "properties": {"json": {"type": "STRING"}},
+                "required": [],
+            }
+        result: dict[str, Any] = {
+            "type": "OBJECT",
+            "properties": converted_properties,
+        }
+        if isinstance(schema.get("description"), str):
+            result["description"] = schema["description"]
+        if schema.get("nullable") is True or (
+            isinstance(raw_type, list) and "null" in raw_type
+        ):
+            result["nullable"] = True
+        filtered_required = [
+            name for name in required if name in converted_properties
+        ]
+        if filtered_required:
+            result["required"] = filtered_required
+        return result
+
+    if subschemas := schema.get("allOf"):
+        dict_subs = [sub for sub in subschemas if isinstance(sub, dict)]
+        if dict_subs:
+            chosen = next((sub for sub in dict_subs if "type" in sub), dict_subs[0])
+            return _gemini_schema(chosen, top_level=top_level)
+
+    if subschemas := schema.get("anyOf") or schema.get("oneOf"):
+        nullable = any(
+            isinstance(sub, dict) and sub.get("type") == "null"
+            for sub in subschemas
+        )
+        non_null = [
+            sub
+            for sub in subschemas
+            if isinstance(sub, dict) and sub.get("type") != "null"
+        ]
+        if not non_null:
+            return {}
+        if any(
+            "properties" in sub or sub.get("type") == "object" for sub in non_null
+        ):
+            merged_props: dict[str, Any] = {}
+            for sub in non_null:
+                if isinstance(sub.get("properties"), dict):
+                    merged_props.update(sub["properties"])
+            converted = _gemini_schema(
+                {"type": "object", "properties": merged_props},
+                top_level=top_level,
+            )
+            if nullable and converted:
+                converted["nullable"] = True
+            if (
+                isinstance(schema.get("description"), str)
+                and converted
+                and "description" not in converted
+            ):
+                converted["description"] = schema["description"]
+            return converted
+        chosen = next((sub for sub in non_null if "type" in sub), non_null[0])
+        converted = _gemini_schema(chosen, top_level=False)
+        if nullable and converted:
+            converted["nullable"] = True
+        if (
+            isinstance(schema.get("description"), str)
+            and converted
+            and "description" not in converted
+        ):
+            converted["description"] = schema["description"]
+        return _gemini_schema(converted, top_level=top_level) if top_level else converted
+
+    resolved_type: str | None = None
+    result = {}
+    if isinstance(raw_type, list):
+        if "null" in raw_type:
+            result["nullable"] = True
+        resolved_type = next(
+            (item for item in raw_type if isinstance(item, str) and item != "null"),
+            None,
+        )
+    elif isinstance(raw_type, str):
+        resolved_type = raw_type
+
     for original_key, original_value in schema.items():
         key = _camel_to_snake(original_key)
         if key not in _SUPPORTED_SCHEMA_KEYS:
             continue
         value = original_value
         if key == "type":
-            value = value.upper()
+            if resolved_type is None:
+                continue
+            value = resolved_type.upper()
         elif key == "format":
-            schema_type = schema.get("type")
             supported = {
                 "string": ("enum", "date-time"),
                 "number": ("float", "double"),
                 "integer": ("int32", "int64"),
             }
-            if value not in supported.get(schema_type, ()):
+            if value not in supported.get(resolved_type, ()):
                 continue
         elif key == "items":
             value = _gemini_schema(value)
@@ -466,11 +642,36 @@ def _gemini_schema(
     if result.get("enum") and result.get("type") != "STRING":
         result["type"] = "STRING"
         result["enum"] = [str(item) for item in result["enum"]]
-    if result.get("type") == "OBJECT" and not result.get("properties"):
-        if top_level:
-            return {}
-        result["properties"] = {"json": {"type": "STRING"}}
-        result["required"] = []
+
+    if "properties" in result and "type" not in result:
+        result["type"] = "OBJECT"
+
+    if result.get("type") == "OBJECT":
+        if not result.get("properties"):
+            if top_level:
+                return {}
+            result["properties"] = {"json": {"type": "STRING"}}
+            result["required"] = []
+        elif "required" in result:
+            filtered_required = [
+                name for name in result["required"] if name in result["properties"]
+            ]
+            if filtered_required:
+                result["required"] = filtered_required
+            else:
+                result.pop("required", None)
+    else:
+        result.pop("required", None)
+        result.pop("properties", None)
+
+    if result.get("type") != "ARRAY":
+        result.pop("items", None)
+        result.pop("min_items", None)
+        result.pop("max_items", None)
+
+    if top_level and result and result.get("type") != "OBJECT":
+        return {}
+
     return result
 
 
@@ -483,7 +684,16 @@ def _camel_to_snake(name: str) -> str:
 def _escape_decode(value: Any) -> Any:
     """Decode escaped Gemini string arguments recursively."""
     if isinstance(value, str):
-        return codecs.escape_decode(bytes(value, "utf-8"))[0].decode("utf-8")
+        if "\\" not in value:
+            return value
+
+        def _replace(match: re.Match[str]) -> str:
+            try:
+                return json.loads(f'"{match.group(0)}"')
+            except (ValueError, UnicodeDecodeError):
+                return match.group(0)
+
+        return _JSON_ESCAPE_RE.sub(_replace, value)
     if isinstance(value, list):
         return [_escape_decode(item) for item in value]
     if isinstance(value, dict):

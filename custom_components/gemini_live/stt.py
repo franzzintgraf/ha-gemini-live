@@ -35,7 +35,11 @@ from homeassistant.helpers.issue_registry import (
 )
 
 from .compat import supports_tts_interruption
-from .gemini import GeminiLiveClient, async_create_gemini_client
+from .gemini import (
+    GeminiLiveClient,
+    async_create_gemini_client,
+    async_get_or_create_gemini_client,
+)
 from .live import LiveConfig, LiveTool, LiveToolResponse
 from .const import (
     CONF_API_KEY,
@@ -700,7 +704,7 @@ class LiveModelSTT(SpeechToTextEntity):
         if active_chat_session is not None:
             session_manager.register_chat_session(self.hass, active_chat_session)
 
-        _LOGGER.warning(
+        _LOGGER.debug(
             "[turn=%s] SDK helper start api_key_present=%s model=%s voice=%s language=%s device_id=%s",
             turn_id,
             bool(api_key),
@@ -798,9 +802,9 @@ class LiveModelSTT(SpeechToTextEntity):
             [definition.name for definition in live_tools],
         )
 
-        _LOGGER.warning("[turn=%s] creating provider client", turn_id)
+        _LOGGER.debug("[turn=%s] creating provider client", turn_id)
         client = await self._async_create_client(api_key)
-        _LOGGER.warning(
+        _LOGGER.debug(
             "[turn=%s] provider client created tool_count=%d system_instruction_chars=%d",
             turn_id,
             len(live_tools),
@@ -829,7 +833,7 @@ class LiveModelSTT(SpeechToTextEntity):
             ),
         )
 
-        _LOGGER.warning(
+        _LOGGER.debug(
             "[turn=%s] live config prepared model=%s voice=%s has_tools=%s "
             "output_transcription=%s barge_in=%s affective_dialog=%s "
             "search_grounding=%s thinking_level=%s",
@@ -847,7 +851,7 @@ class LiveModelSTT(SpeechToTextEntity):
             _LOGGER.debug("[turn=%s] barge-in enabled for provider session", turn_id)
 
         native_audio_model = "native-audio" in (model or "")
-        _LOGGER.warning(
+        _LOGGER.debug(
             "[turn=%s] setup model=%s native_audio_model=%s tools=%d",
             turn_id,
             model,
@@ -860,6 +864,7 @@ class LiveModelSTT(SpeechToTextEntity):
         audio_response_chunk_count = 0
         audio_response_bytes = 0
         audio_sent = False
+        audio_ended = False
         sound_selected = False
         connection_closed = False
         last_response_activity = time.monotonic()
@@ -918,7 +923,7 @@ class LiveModelSTT(SpeechToTextEntity):
             )
             return SpeechResult(fallback_user_text, SpeechResultState.SUCCESS)
 
-        _LOGGER.warning(
+        _LOGGER.debug(
             "[turn=%s] acquiring live-model session conversation=%s",
             turn_id,
             conversation_id,
@@ -929,14 +934,14 @@ class LiveModelSTT(SpeechToTextEntity):
             live_config,
         ) as session:
             _clear_api_issues(self.hass, self.entry, self.integration_domain)
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "[turn=%s] acquired live-model session conversation=%s",
                 turn_id,
                 conversation_id,
             )
 
             async def send_audio() -> None:
-                nonlocal audio_sent
+                nonlocal audio_sent, audio_ended
                 try:
                     first_chunk = True
                     audio_buffer = bytearray()
@@ -944,7 +949,7 @@ class LiveModelSTT(SpeechToTextEntity):
                     pcm_for_diag: list[bytes] = []
                     chunk_count = 0
 
-                    _LOGGER.warning("[turn=%s] send_audio task spawned", turn_id)
+                    _LOGGER.debug("[turn=%s] send_audio task spawned", turn_id)
 
                     async for chunk in stream:
                         if not chunk:
@@ -993,7 +998,7 @@ class LiveModelSTT(SpeechToTextEntity):
                         audio_sent = True
 
                     if diagnostics_enabled and pcm_for_diag:
-                        _LOGGER.warning(
+                        _LOGGER.debug(
                             "[turn=%s] Finished voice streaming. Total blocks dispatched=%d. Metrics=%s",
                             turn_id,
                             chunk_count,
@@ -1003,8 +1008,9 @@ class LiveModelSTT(SpeechToTextEntity):
                     if audio_sent:
                         _LOGGER.debug("[turn=%s] signalling audio stream end", turn_id)
                         await session.end_audio()
+                        audio_ended = True
                 except asyncio.CancelledError:
-                    _LOGGER.warning(
+                    _LOGGER.debug(
                         "[turn=%s] audio sender cancelled (response_started=%s)",
                         turn_id,
                         gemini_replied.is_set(),
@@ -1031,8 +1037,9 @@ class LiveModelSTT(SpeechToTextEntity):
                 nonlocal connection_closed
                 nonlocal no_speech_detected
                 replacement_response_pending = False
+                cancelled_tool_call_ids: set[str] = set()
                 try:
-                    _LOGGER.warning("[turn=%s] receive_responses started", turn_id)
+                    _LOGGER.debug("[turn=%s] receive_responses started", turn_id)
                     async for response in session.receive():
                         if (
                             response.no_speech
@@ -1090,12 +1097,22 @@ class LiveModelSTT(SpeechToTextEntity):
                             )
                         if response.go_away:
                             _LOGGER.warning(
-                                "[turn=%s] Gemini go_away=%s",
+                                "[turn=%s] Gemini go_away=%s; retiring session",
                                 turn_id,
                                 response.go_away,
                             )
+                            session_manager.retire_session(conversation_id)
+                        if response.cancelled_tool_call_ids:
+                            cancelled_tool_call_ids.update(
+                                response.cancelled_tool_call_ids
+                            )
+                            _LOGGER.debug(
+                                "[turn=%s] tool calls cancelled by provider: %s",
+                                turn_id,
+                                response.cancelled_tool_call_ids,
+                            )
                         if response.session_resumption_update:
-                            _LOGGER.warning(
+                            _LOGGER.debug(
                                 "[turn=%s] Gemini session_resumption_update=%s",
                                 turn_id,
                                 response.session_resumption_update,
@@ -1106,7 +1123,7 @@ class LiveModelSTT(SpeechToTextEntity):
                             function_calls = response.tool_calls
                             function_responses = []
 
-                            _LOGGER.warning(
+                            _LOGGER.debug(
                                 "[turn=%s] tool_call count=%d",
                                 turn_id,
                                 len(function_calls),
@@ -1116,6 +1133,17 @@ class LiveModelSTT(SpeechToTextEntity):
                                 tool_name = call.name or ""
                                 tool_args = call.arguments
                                 call_id = call.call_id
+                                if (
+                                    call_id is not None
+                                    and call_id in cancelled_tool_call_ids
+                                ):
+                                    _LOGGER.debug(
+                                        "[turn=%s] skipping cancelled tool call name=%s id=%s",
+                                        turn_id,
+                                        tool_name,
+                                        call_id,
+                                    )
+                                    continue
                                 _LOGGER.debug(
                                     "[turn=%s] LLM tool call name=%s id=%s arguments=%r",
                                     turn_id,
@@ -1202,7 +1230,7 @@ class LiveModelSTT(SpeechToTextEntity):
                                     tool_result,
                                 )
 
-                                _LOGGER.warning(
+                                _LOGGER.debug(
                                     "[turn=%s] tool response prepared name=%s id=%s result_type=%s",
                                     turn_id,
                                     tool_name,
@@ -1210,18 +1238,36 @@ class LiveModelSTT(SpeechToTextEntity):
                                     type(tool_result).__name__,
                                 )
 
+                                if (
+                                    call_id is not None
+                                    and call_id in cancelled_tool_call_ids
+                                ):
+                                    _LOGGER.debug(
+                                        "[turn=%s] dropping cancelled tool response name=%s id=%s",
+                                        turn_id,
+                                        tool_name,
+                                        call_id,
+                                    )
+                                    continue
+
                                 function_responses.append(
                                     LiveToolResponse(tool_name, call_id, tool_result)
                                 )
 
+                            function_responses = [
+                                resp
+                                for resp in function_responses
+                                if resp.call_id is None
+                                or resp.call_id not in cancelled_tool_call_ids
+                            ]
                             if function_responses:
-                                _LOGGER.warning(
+                                _LOGGER.debug(
                                     "[turn=%s] sending %d tool response(s) to the live model",
                                     turn_id,
                                     len(function_responses),
                                 )
                                 await session.send_tool_responses(function_responses)
-                                _LOGGER.warning(
+                                _LOGGER.debug(
                                     "[turn=%s] sent %d tool response(s) to the live model",
                                     turn_id,
                                     len(function_responses),
@@ -1271,7 +1317,7 @@ class LiveModelSTT(SpeechToTextEntity):
                             text_response_parts.append(transcription)
                             if response_text_stream is not None:
                                 response_text_stream.add_chunk(transcription)
-                            _LOGGER.warning(
+                            _LOGGER.debug(
                                 "[turn=%s] outputTranscription text len=%d text=%r",
                                 turn_id,
                                 len(transcription),
@@ -1287,7 +1333,7 @@ class LiveModelSTT(SpeechToTextEntity):
                             )
                             input_transcript_parts.append(transcription)
                             input_transcript_received.set()
-                            _LOGGER.warning(
+                            _LOGGER.debug(
                                 "[turn=%s] inputTranscription text len=%d text=%r",
                                 turn_id,
                                 len(transcription),
@@ -1331,7 +1377,7 @@ class LiveModelSTT(SpeechToTextEntity):
                                 )
                                 response_audio_stream.finish()
                                 continue
-                            _LOGGER.warning(
+                            _LOGGER.debug(
                                 "[turn=%s] turnComplete received; breaking receive loop (audio_chunks=%d text_parts=%d)",
                                 turn_id,
                                 audio_response_chunk_count,
@@ -1339,7 +1385,7 @@ class LiveModelSTT(SpeechToTextEntity):
                             )
                             break
                 except asyncio.CancelledError:
-                    _LOGGER.warning("[turn=%s] receive_responses cancelled", turn_id)
+                    _LOGGER.debug("[turn=%s] receive_responses cancelled", turn_id)
                     raise
                 except Exception as exc:  # noqa: BLE001
                     if _is_connection_closed_ok(exc):
@@ -1371,7 +1417,7 @@ class LiveModelSTT(SpeechToTextEntity):
             no_speech_detected = False
             send_task = asyncio.create_task(send_audio())
             receive_task = asyncio.create_task(receive_responses())
-            _LOGGER.warning("[turn=%s] created send and receive tasks", turn_id)
+            _LOGGER.debug("[turn=%s] created send and receive tasks", turn_id)
 
             async def publish_streaming_turn() -> None:
                 """Release the pipeline once the live model starts producing audio."""
@@ -1412,7 +1458,7 @@ class LiveModelSTT(SpeechToTextEntity):
                     result_future.set_result(
                         SpeechResult(user_text, SpeechResultState.SUCCESS)
                     )
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "[turn=%s] released streaming TTS after first audio; user_transcript=%r",
                     turn_id,
                     user_text[:80],
@@ -1466,6 +1512,7 @@ class LiveModelSTT(SpeechToTextEntity):
                     # timeout. An empty result ends the pipeline run as
                     # "no text recognized", which satellites treat as silence.
                     publish_task.cancel()
+                    session_manager.retire_session(conversation_id)
                     return SpeechResult(None, SpeechResultState.SUCCESS)
                 if receive_task in done:
                     if not send_task.done():
@@ -1536,6 +1583,7 @@ class LiveModelSTT(SpeechToTextEntity):
                     # The provider may report silence after the microphone
                     # stream already ended; the result is the same.
                     publish_task.cancel()
+                    session_manager.retire_session(conversation_id)
                     return SpeechResult(None, SpeechResultState.SUCCESS)
                 if first_audio.is_set():
                     await publish_task
@@ -1556,10 +1604,19 @@ class LiveModelSTT(SpeechToTextEntity):
                     *tasks,
                     return_exceptions=True,
                 )
+                if not support_barge_in and audio_sent and not audio_ended:
+                    session_manager.retire_session(conversation_id)
+                if (
+                    only_after_question
+                    and not session_manager.should_continue_conversation(
+                        conversation_id, only_after_question=True
+                    )
+                ):
+                    session_manager.retire_session(conversation_id)
                 response_audio_stream.finish()
                 if response_text_stream is not None:
                     response_text_stream.finish()
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "[turn=%s] session tasks complete send_done=%s receive_done=%s audio_sent=%s replied=%s",
                     turn_id,
                     send_task.done(),
@@ -1580,7 +1637,7 @@ class LiveModelSTT(SpeechToTextEntity):
             return SpeechResult(None, SpeechResultState.ERROR)
 
         if first_audio.is_set():
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "STT: live-model audio ready: text=%d chars, raw_audio=%d bytes",
                 len(response_text),
                 all_audio_24k_len,
@@ -1615,7 +1672,7 @@ class LiveModelSTT(SpeechToTextEntity):
                 )
             )
 
-        _LOGGER.warning(
+        _LOGGER.debug(
             "[turn=%s] STT returning SpeechResult transcript=%r response_chars=%d elapsed=%.3fs",
             turn_id,
             final_text[:80],
@@ -1772,7 +1829,7 @@ class LiveModelSTT(SpeechToTextEntity):
             )
         self._set_detailed_logging(bool(config.get(CONF_DETAILED_LOGGING, False)))
 
-        _LOGGER.warning(
+        _LOGGER.debug(
             "[turn=%s] STT start language=%s model=%s voice=%s detailed_logging=%s barge_in=%s",
             turn_id,
             metadata.language or "en",
@@ -1814,8 +1871,11 @@ class GeminiLiveSTT(LiveModelSTT):
                 CONF_AFFECTIVE_DIALOG, DEFAULT_AFFECTIVE_DIALOG
             )
         )
-        return await async_create_gemini_client(
-            self.hass, api_key, affective_dialog=affective_dialog
+        entry_data = self.hass.data.get(self.integration_domain, {}).get(
+            self.entry.entry_id
+        )
+        return await async_get_or_create_gemini_client(
+            self.hass, entry_data, api_key, affective_dialog=affective_dialog
         )
 
     @staticmethod

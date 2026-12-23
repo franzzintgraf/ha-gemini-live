@@ -118,7 +118,8 @@ async def _voice_handoff(
     # A previous question must not keep the next ordinary answer listening.
     manager.request_listen(CONVERSATION_ID)
     session = FollowUpReply(_calls(*names), late=late)
-    _bind_client(entity, ScriptedClient(session))
+    client = ScriptedClient(session)
+    _bind_client(entity, client)
     mic = MicStream()
     mic.put(MIC_CHUNK)
     mic.close()
@@ -163,6 +164,7 @@ async def _voice_handoff(
         )
         session.release_gate.set()
         await asyncio.wait_for(run, 2)
+        assert client.close_count == (0 if expected else 1)
         if late:
             assert manager.should_continue_conversation(
                 CONVERSATION_ID, only_after_question=True
