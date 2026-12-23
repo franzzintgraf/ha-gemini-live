@@ -19,6 +19,7 @@ from gemini_live.config_flow import (
 from gemini_live.const import (
     CONF_API_KEY,
     CONF_CONFIGURE_EXTERNAL_SPEAKERS,
+    CONF_EMIT_PLAYBACK_EVENTS,
     CONF_EXTERNAL_SPEAKER_ROUTES,
     CONF_FOLLOW_UP_ACTION,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
@@ -30,6 +31,8 @@ from gemini_live.const import (
     CONF_SATELLITE_ENTITY_ID,
     CONF_VOICE,
     DOMAIN,
+    EVENT_EXTERNAL_SPEAKER_PLAYBACK_FINISHED,
+    EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED,
     GEMINI_EXTERNAL_COORDINATOR_KEY,
     GEMINI_LIVE_LISTEN_TOKEN_PREFIX,
     GEMINI_SESSION_MANAGER_KEY,
@@ -72,14 +75,29 @@ class _FakeEntityRegistry:
         return SimpleNamespace(entity_id=entity_id, device_id=device_id)
 
 
+class _FakeBus:
+    def __init__(self, timeline: list[tuple[str, object]] | None = None) -> None:
+        self.events: list[tuple[str, dict]] = []
+        self._timeline = timeline
+
+    def async_fire(self, event_type: str, event_data: dict | None = None) -> None:
+        payload = dict(event_data or {})
+        self.events.append((event_type, payload))
+        if self._timeline is not None:
+            self._timeline.append(("event", event_type))
+
+
 class _FakeServices:
-    def __init__(self, handler=None) -> None:
+    def __init__(self, handler=None, timeline: list[tuple[str, object]] | None = None) -> None:
         self.calls: list[tuple[str, str, dict, dict | None, bool]] = []
         self._handler = handler
+        self._timeline = timeline
 
     async def async_call(self, domain, service, service_data=None, *, target=None, blocking=False):
         data = dict(service_data or {})
         self.calls.append((domain, service, data, target, blocking))
+        if self._timeline is not None:
+            self._timeline.append(("service", f"{domain}.{service}"))
         if self._handler is not None:
             await self._handler(domain, service, data, target, blocking)
 
@@ -87,7 +105,9 @@ class _FakeServices:
 class _FakeHass:
     def __init__(self, service_handler=None) -> None:
         self.data = {}
-        self.services = _FakeServices(service_handler)
+        self.timeline: list[tuple[str, object]] = []
+        self.bus = _FakeBus(self.timeline)
+        self.services = _FakeServices(service_handler, self.timeline)
         self._tasks: list[asyncio.Task] = []
 
     def async_create_task(self, coro, name=None):
@@ -471,6 +491,212 @@ async def test_silent_response_and_typed_turn_are_not_redirected(monkeypatch) ->
 
 
 @pytest.mark.asyncio
+async def test_playback_events_emitted_when_enabled() -> None:
+    # 1) Disabled by default -> no events emitted
+    async def instant_speak(domain, service, *_args):
+        if domain == "tts" and service == "speak":
+            tr_cur.mark_started()
+            tr_cur.set_duration(0.0)
+            tr_cur.mark_finished()
+
+    tr_cur = PlaybackTracker()
+    hass_off = _FakeHass(service_handler=instant_speak)
+    coord = ExternalSpeakerCoordinator()
+    mgr = LiveSessionManager(idle_timeout=None)
+    fut_off = asyncio.get_running_loop().create_future()
+    fut_off.set_result(False)
+    t_off = coord.schedule_delivery(
+        hass_off,
+        route=ExternalSpeakerRoute(SAT_1, MP_1, playback_buffer=0.0),
+        resolved_satellite_id=SAT_1,
+        resolved_device_id=DEV_1,
+        tts_entity_id=TTS_ENTITY_ID,
+        external_token="-- gemini live -- ext-off",
+        audio=b"wav",
+        tracker=tr_cur,
+        conversation_id="conv-off",
+        session_manager=mgr,
+        follow_up_future=fut_off,
+        response_timeout=30.0,
+    )
+    await asyncio.wait_for(t_off, timeout=1.0)
+    assert hass_off.bus.events == []
+
+    # 2) Enabled, non-follow-up -> started + finished (reason=completed, follow_up=False)
+    tr_cur = PlaybackTracker()
+    hass_nf = _FakeHass(service_handler=instant_speak)
+    fut_nf = asyncio.get_running_loop().create_future()
+    fut_nf.set_result(False)
+    t_nf = coord.schedule_delivery(
+        hass_nf,
+        route=ExternalSpeakerRoute(
+            SAT_1, MP_1, playback_buffer=0.0, emit_playback_events=True
+        ),
+        resolved_satellite_id=SAT_1,
+        resolved_device_id=DEV_1,
+        tts_entity_id=TTS_ENTITY_ID,
+        external_token="-- gemini live -- ext-nf",
+        audio=b"wav",
+        tracker=tr_cur,
+        conversation_id="conv-nf",
+        session_manager=mgr,
+        follow_up_future=fut_nf,
+        response_timeout=30.0,
+    )
+    await asyncio.wait_for(t_nf, timeout=1.0)
+    assert [e[0] for e in hass_nf.bus.events] == [
+        EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED,
+        EVENT_EXTERNAL_SPEAKER_PLAYBACK_FINISHED,
+    ]
+    assert hass_nf.bus.events[1][1]["reason"] == "completed"
+    assert hass_nf.bus.events[1][1]["follow_up"] is False
+    assert hass_nf.bus.events[1][1]["satellite_entity_id"] == SAT_1
+
+    # 3) Enabled, follow-up -> finished fires BEFORE follow_up_action
+    tr_cur = PlaybackTracker()
+    hass_fu = _FakeHass(service_handler=instant_speak)
+    fut_fu = asyncio.get_running_loop().create_future()
+    fut_fu.set_result(True)
+    t_fu = coord.schedule_delivery(
+        hass_fu,
+        route=ExternalSpeakerRoute(
+            SAT_1,
+            MP_1,
+            playback_buffer=0.0,
+            follow_up_action="esphome.respeaker_xvf3800_assistant_start_va",
+            emit_playback_events=True,
+        ),
+        resolved_satellite_id=SAT_1,
+        resolved_device_id=DEV_1,
+        tts_entity_id=TTS_ENTITY_ID,
+        external_token="-- gemini live -- ext-fu",
+        audio=b"wav",
+        tracker=tr_cur,
+        conversation_id="conv-fu",
+        session_manager=mgr,
+        follow_up_future=fut_fu,
+        response_timeout=30.0,
+    )
+    await asyncio.wait_for(t_fu, timeout=1.0)
+    assert hass_fu.bus.events[1][1]["reason"] == "completed"
+    assert hass_fu.bus.events[1][1]["follow_up"] is True
+    assert hass_fu.timeline.index(
+        ("event", EVENT_EXTERNAL_SPEAKER_PLAYBACK_FINISHED)
+    ) < hass_fu.timeline.index(
+        ("service", "esphome.respeaker_xvf3800_assistant_start_va")
+    )
+
+    # 4) Early cancel -> finished fires with reason=cancelled
+    tr_cur = PlaybackTracker()
+    tr_cur.mark_started()
+    tr_cur.set_duration(10.0)
+    tr_cur.mark_finished()
+    hass_cancel = _FakeHass()
+    fut_cancel = asyncio.get_running_loop().create_future()
+    fut_cancel.set_result(True)
+    t_cancel = coord.schedule_delivery(
+        hass_cancel,
+        route=ExternalSpeakerRoute(
+            SAT_1, MP_1, playback_buffer=5.0, emit_playback_events=True
+        ),
+        resolved_satellite_id=SAT_1,
+        resolved_device_id=DEV_1,
+        tts_entity_id=TTS_ENTITY_ID,
+        external_token="-- gemini live -- ext-c",
+        audio=b"wav",
+        tracker=tr_cur,
+        conversation_id="conv-c",
+        session_manager=mgr,
+        follow_up_future=fut_cancel,
+        response_timeout=30.0,
+    )
+    for _ in range(10):
+        if hass_cancel.bus.events:
+            break
+        await asyncio.sleep(0)
+    assert [e[0] for e in hass_cancel.bus.events] == [
+        EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED
+    ]
+    coord.cancel_for_device(DEV_1)
+    with pytest.raises(asyncio.CancelledError):
+        await t_cancel
+    assert [e[0] for e in hass_cancel.bus.events] == [
+        EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED,
+        EVENT_EXTERNAL_SPEAKER_PLAYBACK_FINISHED,
+    ]
+    assert hass_cancel.bus.events[1][1]["reason"] == "cancelled"
+    await coord.async_close_all()
+    await mgr.async_close_all()
+
+
+@pytest.mark.asyncio
+async def test_slow_blocking_tts_speak_does_not_delay_followup() -> None:
+    release_speak = asyncio.Event()
+    speak_started = asyncio.Event()
+    followup_called = asyncio.Event()
+    tracker = PlaybackTracker()
+
+    async def slow_service(domain, service, *_args):
+        if domain == "tts" and service == "speak":
+            speak_started.set()
+            tracker.mark_started()
+            tracker.set_duration(0.0)
+            tracker.mark_finished()
+            await release_speak.wait()
+        elif domain == "esphome" and service == "respeaker_xvf3800_assistant_start_va":
+            followup_called.set()
+
+    hass = _FakeHass(service_handler=slow_service)
+    coordinator = ExternalSpeakerCoordinator()
+    manager = LiveSessionManager(idle_timeout=None)
+    client = _FakeClient()
+    async with manager.acquire(
+        "conv-slow", client, LiveConfig(model="m", voice="v", system_instruction="")
+    ):
+        pass
+    manager.register_pending_followup("conv-slow", DEV_1)
+
+    follow_up_future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    follow_up_future.set_result(True)
+
+    task = coordinator.schedule_delivery(
+        hass,
+        route=ExternalSpeakerRoute(
+            SAT_1,
+            MP_1,
+            playback_buffer=0.0,
+            follow_up_action="esphome.respeaker_xvf3800_assistant_start_va",
+        ),
+        resolved_satellite_id=SAT_1,
+        resolved_device_id=DEV_1,
+        tts_entity_id=TTS_ENTITY_ID,
+        external_token="-- gemini live -- ext-slow",
+        audio=b"wav",
+        tracker=tracker,
+        conversation_id="conv-slow",
+        session_manager=manager,
+        follow_up_future=follow_up_future,
+        response_timeout=30.0,
+    )
+
+    await asyncio.wait_for(speak_started.wait(), timeout=1.0)
+    # Follow-up must trigger even though tts.speak is still blocked on release_speak.
+    await asyncio.wait_for(followup_called.wait(), timeout=1.0)
+    assert not release_speak.is_set()
+    assert len(coordinator._speak_tasks) == 1
+    await asyncio.wait_for(task, timeout=1.0)
+    assert [call[0:2] for call in hass.services.calls] == [
+        ("tts", "speak"),
+        ("esphome", "respeaker_xvf3800_assistant_start_va"),
+    ]
+
+    release_speak.set()
+    await coordinator.async_close_all()
+    assert not coordinator._speak_tasks
+    await manager.async_close_all()
+
+
+@pytest.mark.asyncio
 async def test_early_wake_word_cancels_pending_external_followup() -> None:
     hass = _FakeHass()
     coordinator = ExternalSpeakerCoordinator()
@@ -639,6 +865,7 @@ async def test_options_flow_manages_multiple_routes_and_reconfigure_preserves(
             CONF_PLAYBACK_BUFFER: 3.0,
             CONF_FOLLOW_UP_ACTION: "",
             CONF_FOLLOW_UP_PREANNOUNCE: True,
+            CONF_EMIT_PLAYBACK_EVENTS: True,
         }
     )
 
@@ -647,7 +874,9 @@ async def test_options_flow_manages_multiple_routes_and_reconfigure_preserves(
 
     saved = await flow.async_step_external_speakers({"action": "save"})
     assert saved["data"][CONF_EXTERNAL_SPEAKER_ROUTES] == [
-        ExternalSpeakerRoute(SAT_1, "media_player.new_living_room", 3.0, "", True).to_dict()
+        ExternalSpeakerRoute(
+            SAT_1, "media_player.new_living_room", 3.0, "", True, True
+        ).to_dict()
     ]
     assert CONF_CONFIGURE_EXTERNAL_SPEAKERS not in saved["data"]
 

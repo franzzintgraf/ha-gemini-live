@@ -26,6 +26,7 @@ from .const import (
     CONF_CONFIGURE_EXTERNAL_SPEAKERS,
     CONF_DETAILED_LOGGING,
     CONF_ELEVENLABS_AGENT_ID,
+    CONF_EMIT_PLAYBACK_EVENTS,
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_ENABLE_SILENT_RESPONSES,
@@ -51,6 +52,7 @@ from .const import (
     CONF_USE_EXTENDED_VOICES,
     CONF_VOICE,
     DEFAULT_AFFECTIVE_DIALOG,
+    DEFAULT_EMIT_PLAYBACK_EVENTS,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
     DEFAULT_ENABLE_SILENT_RESPONSES,
@@ -1043,9 +1045,10 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
                     f"(preannounce: {'on' if route.follow_up_preannounce else 'off'})"
                 )
             )
+            events_label = ", events: on" if route.emit_playback_events else ""
             summary_lines.append(
                 f"- {route.satellite_entity_id} -> {route.media_player_entity_id} "
-                f"(buffer: {route.playback_buffer:g}s, {mode})"
+                f"(buffer: {route.playback_buffer:g}s, {mode}{events_label})"
             )
             options.append(
                 selector.SelectOptionDict(
@@ -1114,6 +1117,11 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
                     follow_up_preannounce=bool(
                         user_input.get(CONF_FOLLOW_UP_PREANNOUNCE, False)
                     ),
+                    emit_playback_events=bool(
+                        user_input.get(
+                            CONF_EMIT_PLAYBACK_EVENTS, DEFAULT_EMIT_PLAYBACK_EVENTS
+                        )
+                    ),
                 )
                 excluded = {new_route.satellite_entity_id}
                 if self._editing_satellite_id:
@@ -1150,6 +1158,19 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
             bool(current_values.get(CONF_FOLLOW_UP_PREANNOUNCE, False))
             if current_values is not None
             else (editing_route.follow_up_preannounce if editing_route else False)
+        )
+        emit_events_default = (
+            bool(
+                current_values.get(
+                    CONF_EMIT_PLAYBACK_EVENTS, DEFAULT_EMIT_PLAYBACK_EVENTS
+                )
+            )
+            if current_values is not None
+            else (
+                editing_route.emit_playback_events
+                if editing_route
+                else DEFAULT_EMIT_PLAYBACK_EVENTS
+            )
         )
         action_suggested = (
             current_values.get(CONF_FOLLOW_UP_ACTION, "")
@@ -1192,6 +1213,10 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
                     vol.Optional(
                         CONF_FOLLOW_UP_PREANNOUNCE,
                         default=preannounce_default,
+                    ): selector.BooleanSelector(),
+                    vol.Optional(
+                        CONF_EMIT_PLAYBACK_EVENTS,
+                        default=emit_events_default,
                     ): selector.BooleanSelector(),
                     vol.Optional(
                         CONF_FOLLOW_UP_ACTION,

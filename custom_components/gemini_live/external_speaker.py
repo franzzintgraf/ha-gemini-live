@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 import io
 import logging
@@ -18,13 +19,17 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
 from .const import (
+    CONF_EMIT_PLAYBACK_EVENTS,
     CONF_EXTERNAL_SPEAKER_ROUTES,
     CONF_FOLLOW_UP_ACTION,
     CONF_FOLLOW_UP_PREANNOUNCE,
     CONF_MEDIA_PLAYER_ENTITY_ID,
     CONF_PLAYBACK_BUFFER,
     CONF_SATELLITE_ENTITY_ID,
+    DEFAULT_EMIT_PLAYBACK_EVENTS,
     DEFAULT_PLAYBACK_BUFFER,
+    EVENT_EXTERNAL_SPEAKER_PLAYBACK_FINISHED,
+    EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED,
     GEMINI_LIVE_LISTEN_TOKEN_PREFIX,
     MAX_PLAYBACK_BUFFER,
     MIN_PLAYBACK_BUFFER,
@@ -63,6 +68,7 @@ class ExternalSpeakerRoute:
     playback_buffer: float = DEFAULT_PLAYBACK_BUFFER
     follow_up_action: str = ""
     follow_up_preannounce: bool = False
+    emit_playback_events: bool = DEFAULT_EMIT_PLAYBACK_EVENTS
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the route for config entry storage."""
@@ -72,6 +78,7 @@ class ExternalSpeakerRoute:
             CONF_PLAYBACK_BUFFER: self.playback_buffer,
             CONF_FOLLOW_UP_ACTION: self.follow_up_action,
             CONF_FOLLOW_UP_PREANNOUNCE: self.follow_up_preannounce,
+            CONF_EMIT_PLAYBACK_EVENTS: self.emit_playback_events,
         }
 
     @classmethod
@@ -103,6 +110,9 @@ class ExternalSpeakerRoute:
             ),
             follow_up_action=follow_up_action,
             follow_up_preannounce=bool(data.get(CONF_FOLLOW_UP_PREANNOUNCE, False)),
+            emit_playback_events=bool(
+                data.get(CONF_EMIT_PLAYBACK_EVENTS, DEFAULT_EMIT_PLAYBACK_EVENTS)
+            ),
         )
 
 
@@ -227,6 +237,7 @@ class ExternalSpeakerCoordinator:
     def __init__(self) -> None:
         """Initialize the coordinator."""
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._speak_tasks: set[asyncio.Task[Any]] = set()
 
     def cancel_for_device(self, device_key: str | None) -> None:
         """Cancel any active external-speaker delivery task for a device."""
@@ -237,14 +248,17 @@ class ExternalSpeakerCoordinator:
             task.cancel()
 
     async def async_close_all(self) -> None:
-        """Cancel all running delivery tasks and wait for cleanup."""
+        """Cancel all running delivery and tts.speak tasks and wait for cleanup."""
         tasks = list(self._tasks.values())
         self._tasks.clear()
-        for task in tasks:
+        speak_tasks = list(self._speak_tasks)
+        self._speak_tasks.clear()
+        all_tasks = [*tasks, *speak_tasks]
+        for task in all_tasks:
             if not task.done():
                 task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if all_tasks:
+            await asyncio.gather(*all_tasks, return_exceptions=True)
 
     def schedule_delivery(
         self,
@@ -308,46 +322,178 @@ class ExternalSpeakerCoordinator:
     ) -> None:
         """Stream audio to the external speaker and re-open the mic if needed."""
         current_task = asyncio.current_task()
+        started_emitted = False
+        finished_emitted = False
+        should_follow_up = False
+        audio_duration = 0.0
+
+        def _fire_event(event_type: str, payload: dict[str, Any]) -> None:
+            if hasattr(hass, "bus") and hass.bus is not None:
+                hass.bus.async_fire(event_type, payload)
+
+        def _fire_finished(reason: str) -> None:
+            nonlocal finished_emitted
+            if started_emitted and not finished_emitted:
+                finished_emitted = True
+                _fire_event(
+                    EVENT_EXTERNAL_SPEAKER_PLAYBACK_FINISHED,
+                    {
+                        "satellite_entity_id": resolved_satellite_id,
+                        "device_id": resolved_device_id,
+                        "media_player_entity_id": route.media_player_entity_id,
+                        "conversation_id": conversation_id,
+                        "audio_duration": round(audio_duration, 3),
+                        "follow_up": should_follow_up,
+                        "reason": reason,
+                    },
+                )
+
         try:
-            await hass.services.async_call(
-                "tts",
-                "speak",
-                {
-                    "media_player_entity_id": route.media_player_entity_id,
-                    "message": external_token,
-                    "cache": False,
-                },
-                target={"entity_id": tts_entity_id},
-                blocking=True,
+            speak_started_at = time.monotonic()
+            speak_task = asyncio.create_task(
+                hass.services.async_call(
+                    "tts",
+                    "speak",
+                    {
+                        "media_player_entity_id": route.media_player_entity_id,
+                        "message": external_token,
+                        "cache": False,
+                    },
+                    target={"entity_id": tts_entity_id},
+                    blocking=True,
+                ),
+                name=f"gemini_live tts.speak {device_key}",
             )
-            await asyncio.wait_for(
-                tracker.started_event.wait(),
-                timeout=self.TTS_FETCH_START_TIMEOUT,
-            )
+            self._speak_tasks.add(speak_task)
+
+            def _on_speak_done(completed_task: asyncio.Task[Any]) -> None:
+                self._speak_tasks.discard(completed_task)
+                if completed_task.cancelled():
+                    return
+                elapsed_speak = time.monotonic() - speak_started_at
+                if exc := completed_task.exception():
+                    _LOGGER.debug(
+                        "Background tts.speak for %s -> %s failed after %.2fs: %s",
+                        resolved_satellite_id,
+                        route.media_player_entity_id,
+                        elapsed_speak,
+                        exc,
+                    )
+                else:
+                    _LOGGER.debug(
+                        "Background tts.speak for %s -> %s returned after %.2fs",
+                        resolved_satellite_id,
+                        route.media_player_entity_id,
+                        elapsed_speak,
+                    )
+
+            speak_task.add_done_callback(_on_speak_done)
+
+            started_waiter = asyncio.create_task(tracker.started_event.wait())
+            try:
+                done, _pending = await asyncio.wait(
+                    {started_waiter, speak_task},
+                    timeout=self.TTS_FETCH_START_TIMEOUT,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not started_waiter.done():
+                    started_waiter.cancel()
+                with suppress(asyncio.CancelledError):
+                    await started_waiter
+
+            if not tracker.started_event.is_set():
+                if speak_task in done:
+                    speak_task.result()
+                    remaining_start_timeout = max(
+                        0.0,
+                        self.TTS_FETCH_START_TIMEOUT
+                        - (time.monotonic() - speak_started_at),
+                    )
+                    await asyncio.wait_for(
+                        tracker.started_event.wait(),
+                        timeout=remaining_start_timeout,
+                    )
+                else:
+                    raise TimeoutError(
+                        f"Timed out after {self.TTS_FETCH_START_TIMEOUT:.1f}s waiting "
+                        f"for {route.media_player_entity_id} to start fetching TTS stream"
+                    )
+            elif (
+                speak_task.done()
+                and not speak_task.cancelled()
+                and speak_task.exception() is not None
+            ):
+                speak_task.result()
+
+            if route.emit_playback_events:
+                started_emitted = True
+                _fire_event(
+                    EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED,
+                    {
+                        "satellite_entity_id": resolved_satellite_id,
+                        "device_id": resolved_device_id,
+                        "media_player_entity_id": route.media_player_entity_id,
+                        "conversation_id": conversation_id,
+                    },
+                )
+
             finish_timeout = max(response_timeout * 2, self.TTS_STREAM_FINISH_TIMEOUT)
             await asyncio.wait_for(
                 tracker.finished_event.wait(),
                 timeout=finish_timeout,
             )
-            should_follow_up = await follow_up_future
-            if not should_follow_up:
-                return
+            if (
+                speak_task.done()
+                and not speak_task.cancelled()
+                and speak_task.exception() is not None
+            ):
+                speak_task.result()
 
+            should_follow_up = await follow_up_future
             elapsed = max(
                 0.0,
                 time.monotonic() - (tracker.started_at or time.monotonic()),
             )
-            remaining = max(0.0, tracker.audio_duration_seconds - elapsed) + max(
+            audio_duration = tracker.audio_duration_seconds
+            remaining = max(0.0, audio_duration - elapsed) + max(
                 0.0, route.playback_buffer
             )
+            _LOGGER.debug(
+                "External speaker stream finished for %s -> %s: "
+                "audio_duration=%.2fs elapsed=%.2fs buffer=%.2fs sleep=%.2fs "
+                "speak_done=%s follow_up=%s",
+                resolved_satellite_id,
+                route.media_player_entity_id,
+                audio_duration,
+                elapsed,
+                route.playback_buffer,
+                remaining,
+                speak_task.done(),
+                should_follow_up,
+            )
+            if not should_follow_up:
+                if started_emitted:
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                    _fire_finished("completed")
+                return
+
             if remaining > 0:
                 await asyncio.sleep(remaining)
+
+            _fire_finished("completed")
 
             if resolved_device_id:
                 session_manager.refresh_pending_followup(
                     resolved_device_id, self.FOLLOW_UP_TRIGGER_TTL
                 )
 
+            _LOGGER.debug(
+                "Triggering external speaker follow-up for %s (action=%s)",
+                resolved_satellite_id,
+                route.follow_up_action or "assist_satellite.start_conversation",
+            )
             if route.follow_up_action:
                 domain, service = route.follow_up_action.split(".", 1)
                 await hass.services.async_call(
@@ -373,10 +519,12 @@ class ExternalSpeakerCoordinator:
                     blocking=True,
                 )
         except asyncio.CancelledError:
+            _fire_finished("cancelled")
             if isinstance(audio, AudioStream) and not tracker.started_event.is_set():
                 audio.finish()
             raise
         except Exception as exc:  # noqa: BLE001
+            _fire_finished("error")
             _LOGGER.warning(
                 "External speaker delivery failed for satellite %s -> %s: %s",
                 resolved_satellite_id,

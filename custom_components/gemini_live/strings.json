@@ -212,14 +212,16 @@
           "media_player_entity_id": "External media player",
           "playback_buffer": "Playback tail buffer",
           "follow_up_preannounce": "Play preannounce chime before follow-up listening",
-          "follow_up_action": "Custom follow-up action (optional)"
+          "follow_up_action": "Custom follow-up action (optional)",
+          "emit_playback_events": "Emit playback start/finished events"
         },
         "data_description": {
           "satellite_entity_id": "Voice satellite whose spoken responses should be redirected.",
           "media_player_entity_id": "Media player that will play the redirected responses via tts.speak.",
           "playback_buffer": "Extra delay in seconds after audio duration finishes before re-opening the satellite microphone (useful for Music Assistant or speaker buffering).",
           "follow_up_preannounce": "When using the default assist_satellite.start_conversation follow-up trigger, play the satellite's preannounce chime before listening.",
-          "follow_up_action": "Optional domain.service action to re-open listening directly (for example esphome.respeaker_xvf3800_assistant_start_va). Leave empty to use assist_satellite.start_conversation with a short silent clip."
+          "follow_up_action": "Optional domain.service action to re-open listening directly (for example esphome.respeaker_xvf3800_assistant_start_va). Leave empty to use assist_satellite.start_conversation with a short silent clip.",
+          "emit_playback_events": "Fire gemini_live_external_speaker_playback_started and gemini_live_external_speaker_playback_finished Home Assistant events around external speaker playback (for example to animate a satellite LED ring)."
         }
       }
     },

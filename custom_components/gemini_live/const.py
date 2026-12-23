@@ -29,6 +29,7 @@ CONF_MEDIA_PLAYER_ENTITY_ID = "media_player_entity_id"
 CONF_PLAYBACK_BUFFER = "playback_buffer"
 CONF_FOLLOW_UP_ACTION = "follow_up_action"
 CONF_FOLLOW_UP_PREANNOUNCE = "follow_up_preannounce"
+CONF_EMIT_PLAYBACK_EVENTS = "emit_playback_events"
 
 DEFAULT_MODEL = "gemini-3.1-flash-live-preview"
 DEFAULT_VOICE = "Puck"
@@ -49,6 +50,9 @@ MAX_RESPONSE_TIMEOUT = 120
 DEFAULT_PLAYBACK_BUFFER = 2.0
 MIN_PLAYBACK_BUFFER = 0.0
 MAX_PLAYBACK_BUFFER = 15.0
+DEFAULT_EMIT_PLAYBACK_EVENTS = False
+EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED = "gemini_live_external_speaker_playback_started"
+EVENT_EXTERNAL_SPEAKER_PLAYBACK_FINISHED = "gemini_live_external_speaker_playback_finished"
 PROVIDER_GEMINI = "gemini"
 PROVIDER_OPENAI = "openai"
 PROVIDER_PERSONAPLEX = "personaplex"
