@@ -24,7 +24,15 @@ from .const import (
     CONF_AWS_SECRET_ACCESS_KEY,
     CONF_AWS_SESSION_TOKEN,
     CONF_CONFIGURE_EXTERNAL_SPEAKERS,
+    CONF_CONFIGURE_VOLUME_DUCKING,
     CONF_DETAILED_LOGGING,
+    CONF_DUCKING_ACTIVE_STATES,
+    CONF_DUCKING_FADE_DURATION,
+    CONF_DUCKING_MIN_VOLUME,
+    CONF_DUCKING_MODE,
+    CONF_DUCKING_PHASE,
+    CONF_DUCKING_RESTORE_DELAY,
+    CONF_DUCKING_VOLUME,
     CONF_ELEVENLABS_AGENT_ID,
     CONF_EMIT_PLAYBACK_EVENTS,
     CONF_ENCOURAGE_WEB_SEARCH,
@@ -52,7 +60,15 @@ from .const import (
     CONF_TRANSCRIBE_NOVA,
     CONF_USE_EXTENDED_VOICES,
     CONF_VOICE,
+    CONF_VOLUME_DUCKING_RULES,
     DEFAULT_AFFECTIVE_DIALOG,
+    DEFAULT_DUCKING_ACTIVE_STATES,
+    DEFAULT_DUCKING_FADE_DURATION,
+    DEFAULT_DUCKING_MIN_VOLUME,
+    DEFAULT_DUCKING_MODE,
+    DEFAULT_DUCKING_PHASE,
+    DEFAULT_DUCKING_RESTORE_DELAY,
+    DEFAULT_DUCKING_VOLUME,
     DEFAULT_EMIT_PLAYBACK_EVENTS,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
@@ -70,6 +86,15 @@ from .const import (
     DEFAULT_TRANSCRIBE_GPT,
     DEFAULT_VOICE,
     DOMAIN,
+    DUCKING_ACTIVE_ALWAYS,
+    DUCKING_ACTIVE_PLAYING,
+    DUCKING_ACTIVE_PLAYING_OR_ON,
+    DUCKING_MODE_ABSOLUTE,
+    DUCKING_MODE_MUTE,
+    DUCKING_MODE_PAUSE,
+    DUCKING_MODE_RELATIVE,
+    DUCKING_PHASE_FULL_TURN,
+    DUCKING_PHASE_LISTENING_ONLY,
     EXTENDED_VOICES_MODELS,
     MINIMAL_THINKING_LEVEL,
     MINIMAL_THINKING_MODELS,
@@ -86,9 +111,13 @@ from .const import (
     PERSONAPLEX_AVAILABLE_VOICES_INFO,
     PERSONAPLEX_DEFAULT_MODEL,
     PERSONAPLEX_DEFAULT_VOICE,
+    MAX_DUCKING_FADE_DURATION,
+    MAX_DUCKING_RESTORE_DELAY,
     MAX_PLAYBACK_BUFFER,
     MAX_PRE_BUFFER,
     MAX_RESPONSE_TIMEOUT,
+    MIN_DUCKING_FADE_DURATION,
+    MIN_DUCKING_RESTORE_DELAY,
     MIN_PLAYBACK_BUFFER,
     MIN_PRE_BUFFER,
     MIN_RESPONSE_TIMEOUT,
@@ -127,6 +156,7 @@ from .external_speaker import (
     validate_follow_up_action,
 )
 from .gemini import GeminiVoice, async_list_gemini_voices
+from .volume_ducking import VolumeDuckingRule, parse_volume_ducking_rules
 
 _LOGGER = logging.getLogger(__name__)
 _SPEECH_LANGUAGE_TAG = re.compile(r"[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*")
@@ -603,6 +633,12 @@ def _provider_schema(
                 default=bool(current.get(CONF_CONFIGURE_EXTERNAL_SPEAKERS, False)),
             )
         ] = selector.BooleanSelector()
+        fields[
+            vol.Optional(
+                CONF_CONFIGURE_VOLUME_DUCKING,
+                default=bool(current.get(CONF_CONFIGURE_VOLUME_DUCKING, False)),
+            )
+        ] = selector.BooleanSelector()
     return vol.Schema(fields)
 
 
@@ -900,6 +936,10 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
                     data[CONF_EXTERNAL_SPEAKER_ROUTES] = config[
                         CONF_EXTERNAL_SPEAKER_ROUTES
                     ]
+                if CONF_VOLUME_DUCKING_RULES in config:
+                    data[CONF_VOLUME_DUCKING_RULES] = config[
+                        CONF_VOLUME_DUCKING_RULES
+                    ]
                 return self.async_update_reload_and_abort(
                     entry, data_updates=data, options={}
                 )
@@ -922,6 +962,10 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             if CONF_EXTERNAL_SPEAKER_ROUTES in config:
                 user_input[CONF_EXTERNAL_SPEAKER_ROUTES] = config[
                     CONF_EXTERNAL_SPEAKER_ROUTES
+                ]
+            if CONF_VOLUME_DUCKING_RULES in config:
+                user_input[CONF_VOLUME_DUCKING_RULES] = config[
+                    CONF_VOLUME_DUCKING_RULES
                 ]
             return self.async_update_reload_and_abort(
                 entry,
@@ -946,29 +990,45 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
     """Manage live provider options."""
 
     def __init__(self) -> None:
-        """Initialize per-flow external speaker editing state."""
+        """Initialize per-flow external speaker and ducking editing state."""
         self._pending_options: dict[str, Any] | None = None
         self._routes: list[ExternalSpeakerRoute] = []
         self._editing_satellite_id: str | None = None
+        self._ducking_rules: list[VolumeDuckingRule] = []
+        self._editing_ducking_key: str | None = None
+        self._manage_volume_ducking: bool = False
 
     async def _async_finish_or_manage_speakers(
         self, data: dict[str, Any], existing_config: dict[str, Any]
     ):
-        """Save options directly or open the external speaker route manager."""
+        """Save options directly or open speaker/ducking management steps."""
         manage_speakers = bool(data.pop(CONF_CONFIGURE_EXTERNAL_SPEAKERS, False))
+        manage_ducking = bool(data.pop(CONF_CONFIGURE_VOLUME_DUCKING, False))
         existing_routes = parse_external_speaker_routes(
             existing_config.get(CONF_EXTERNAL_SPEAKER_ROUTES)
         )
-        if not manage_speakers:
-            if existing_routes or CONF_EXTERNAL_SPEAKER_ROUTES in existing_config:
-                data[CONF_EXTERNAL_SPEAKER_ROUTES] = [
-                    route.to_dict() for route in existing_routes
-                ]
+        existing_ducking = parse_volume_ducking_rules(
+            existing_config.get(CONF_VOLUME_DUCKING_RULES)
+        )
+        if existing_routes or CONF_EXTERNAL_SPEAKER_ROUTES in existing_config:
+            data[CONF_EXTERNAL_SPEAKER_ROUTES] = [
+                route.to_dict() for route in existing_routes
+            ]
+        if existing_ducking or CONF_VOLUME_DUCKING_RULES in existing_config:
+            data[CONF_VOLUME_DUCKING_RULES] = [
+                rule.to_dict() for rule in existing_ducking
+            ]
+        if not manage_speakers and not manage_ducking:
             return self.async_create_entry(title="", data=data)
         self._pending_options = data
         self._routes = list(existing_routes)
+        self._ducking_rules = list(existing_ducking)
         self._editing_satellite_id = None
-        return await self.async_step_external_speakers()
+        self._editing_ducking_key = None
+        self._manage_volume_ducking = manage_ducking
+        if manage_speakers:
+            return await self.async_step_external_speakers()
+        return await self.async_step_volume_ducking()
 
     async def async_step_init(self, user_input=None):
         """Update the provider's connection and response settings."""
@@ -1032,6 +1092,10 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
             data[CONF_EXTERNAL_SPEAKER_ROUTES] = [
                 route.to_dict() for route in self._routes
             ]
+            if self._manage_volume_ducking:
+                self._pending_options = data
+                self._manage_volume_ducking = False
+                return await self.async_step_volume_ducking()
             return self.async_create_entry(title="", data=data)
 
         options: list[selector.SelectOptionDict] = [
@@ -1261,4 +1325,312 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
                 }
             ),
             errors=errors,
+        )
+
+    async def async_step_volume_ducking(self, user_input=None):
+        """Manage per-satellite, multi-player volume ducking rules."""
+        if user_input is not None:
+            action = user_input.get("action", "save")
+            if action == "add":
+                self._editing_ducking_key = None
+                return await self.async_step_volume_ducking_rule()
+            if action.startswith("edit:"):
+                self._editing_ducking_key = action.removeprefix("edit:")
+                return await self.async_step_volume_ducking_rule()
+            if action.startswith("remove:"):
+                target_key = action.removeprefix("remove:")
+                self._ducking_rules = [
+                    rule
+                    for rule in self._ducking_rules
+                    if rule.rule_key != target_key
+                ]
+                return await self.async_step_volume_ducking()
+            data = dict(self._pending_options or {})
+            data[CONF_VOLUME_DUCKING_RULES] = [
+                rule.to_dict() for rule in self._ducking_rules
+            ]
+            return self.async_create_entry(title="", data=data)
+
+        options: list[selector.SelectOptionDict] = [
+            selector.SelectOptionDict(value="add", label="Add volume ducking rule")
+        ]
+        summary_lines: list[str] = []
+        for rule in self._ducking_rules:
+            scope = rule.satellite_entity_id or "All satellites"
+            mode_label = (
+                f"{rule.mode} {rule.volume_level}%"
+                if rule.mode in (DUCKING_MODE_RELATIVE, DUCKING_MODE_ABSOLUTE)
+                else rule.mode
+            )
+            fade_label = (
+                f", fade: {rule.fade_duration:g}s" if rule.fade_duration > 0 else ""
+            )
+            summary_lines.append(
+                f"- {scope} -> {rule.media_player_entity_id} "
+                f"({mode_label}, {rule.active_states}, {rule.phase}, "
+                f"restore: {rule.restore_delay:g}s{fade_label})"
+            )
+            options.append(
+                selector.SelectOptionDict(
+                    value=f"edit:{rule.rule_key}",
+                    label=f"Edit {scope} -> {rule.media_player_entity_id}",
+                )
+            )
+            options.append(
+                selector.SelectOptionDict(
+                    value=f"remove:{rule.rule_key}",
+                    label=f"Remove {scope} -> {rule.media_player_entity_id}",
+                )
+            )
+        options.append(
+            selector.SelectOptionDict(value="save", label="Save and finish")
+        )
+        rules_summary = (
+            "\n".join(summary_lines)
+            if summary_lines
+            else "No volume ducking rules configured."
+        )
+        return self.async_show_form(
+            step_id="volume_ducking",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        "action", default="save" if self._ducking_rules else "add"
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=options,
+                            mode=selector.SelectSelectorMode.LIST,
+                        )
+                    )
+                }
+            ),
+            description_placeholders={"rules_summary": rules_summary},
+        )
+
+    async def async_step_volume_ducking_rule(self, user_input=None):
+        """Add or edit one per-satellite/global media player ducking rule."""
+        editing_rule = next(
+            (
+                rule
+                for rule in self._ducking_rules
+                if self._editing_ducking_key
+                and rule.rule_key == self._editing_ducking_key
+            ),
+            None,
+        )
+        if user_input is not None:
+            new_rule = VolumeDuckingRule(
+                media_player_entity_id=user_input[CONF_MEDIA_PLAYER_ENTITY_ID],
+                satellite_entity_id=str(
+                    user_input.get(CONF_SATELLITE_ENTITY_ID) or ""
+                ).strip(),
+                mode=user_input.get(CONF_DUCKING_MODE, DEFAULT_DUCKING_MODE),
+                volume_level=int(
+                    round(
+                        float(user_input.get(CONF_DUCKING_VOLUME, DEFAULT_DUCKING_VOLUME))
+                    )
+                ),
+                min_volume=int(
+                    round(
+                        float(
+                            user_input.get(
+                                CONF_DUCKING_MIN_VOLUME, DEFAULT_DUCKING_MIN_VOLUME
+                            )
+                        )
+                    )
+                ),
+                active_states=user_input.get(
+                    CONF_DUCKING_ACTIVE_STATES, DEFAULT_DUCKING_ACTIVE_STATES
+                ),
+                phase=user_input.get(CONF_DUCKING_PHASE, DEFAULT_DUCKING_PHASE),
+                restore_delay=float(
+                    user_input.get(
+                        CONF_DUCKING_RESTORE_DELAY, DEFAULT_DUCKING_RESTORE_DELAY
+                    )
+                ),
+                fade_duration=float(
+                    user_input.get(
+                        CONF_DUCKING_FADE_DURATION, DEFAULT_DUCKING_FADE_DURATION
+                    )
+                ),
+            )
+            excluded = {new_rule.rule_key}
+            if self._editing_ducking_key:
+                excluded.add(self._editing_ducking_key)
+            self._ducking_rules = [
+                rule for rule in self._ducking_rules if rule.rule_key not in excluded
+            ]
+            self._ducking_rules.append(new_rule)
+            self._editing_ducking_key = None
+            return await self.async_step_volume_ducking()
+
+        satellite_suggested = editing_rule.satellite_entity_id if editing_rule else ""
+        media_player_default = (
+            editing_rule.media_player_entity_id if editing_rule else None
+        )
+        media_player_marker = (
+            vol.Required(CONF_MEDIA_PLAYER_ENTITY_ID, default=media_player_default)
+            if media_player_default
+            else vol.Required(CONF_MEDIA_PLAYER_ENTITY_ID)
+        )
+        satellite_marker = (
+            vol.Optional(
+                CONF_SATELLITE_ENTITY_ID,
+                description={"suggested_value": satellite_suggested},
+            )
+            if satellite_suggested
+            else vol.Optional(CONF_SATELLITE_ENTITY_ID)
+        )
+        return self.async_show_form(
+            step_id="volume_ducking_rule",
+            data_schema=vol.Schema(
+                {
+                    satellite_marker: selector.EntitySelector(
+                        selector.EntitySelectorConfig(domain="assist_satellite")
+                    ),
+                    media_player_marker: selector.EntitySelector(
+                        selector.EntitySelectorConfig(domain="media_player")
+                    ),
+                    vol.Required(
+                        CONF_DUCKING_MODE,
+                        default=(
+                            editing_rule.mode if editing_rule else DEFAULT_DUCKING_MODE
+                        ),
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=[
+                                selector.SelectOptionDict(
+                                    value=DUCKING_MODE_RELATIVE,
+                                    label="Relative (% of current volume)",
+                                ),
+                                selector.SelectOptionDict(
+                                    value=DUCKING_MODE_ABSOLUTE,
+                                    label="Absolute (target %, never louder)",
+                                ),
+                                selector.SelectOptionDict(
+                                    value=DUCKING_MODE_MUTE,
+                                    label="Mute",
+                                ),
+                                selector.SelectOptionDict(
+                                    value=DUCKING_MODE_PAUSE,
+                                    label="Pause and resume",
+                                ),
+                            ],
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                    vol.Optional(
+                        CONF_DUCKING_VOLUME,
+                        default=(
+                            editing_rule.volume_level
+                            if editing_rule
+                            else DEFAULT_DUCKING_VOLUME
+                        ),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=0,
+                            max=100,
+                            step=5,
+                            mode=selector.NumberSelectorMode.BOX,
+                            unit_of_measurement="%",
+                        )
+                    ),
+                    vol.Optional(
+                        CONF_DUCKING_MIN_VOLUME,
+                        default=(
+                            editing_rule.min_volume
+                            if editing_rule
+                            else DEFAULT_DUCKING_MIN_VOLUME
+                        ),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=0,
+                            max=100,
+                            step=5,
+                            mode=selector.NumberSelectorMode.BOX,
+                            unit_of_measurement="%",
+                        )
+                    ),
+                    vol.Required(
+                        CONF_DUCKING_ACTIVE_STATES,
+                        default=(
+                            editing_rule.active_states
+                            if editing_rule
+                            else DEFAULT_DUCKING_ACTIVE_STATES
+                        ),
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=[
+                                selector.SelectOptionDict(
+                                    value=DUCKING_ACTIVE_PLAYING,
+                                    label="Playing only",
+                                ),
+                                selector.SelectOptionDict(
+                                    value=DUCKING_ACTIVE_PLAYING_OR_ON,
+                                    label="Playing or on (TVs / AVRs)",
+                                ),
+                                selector.SelectOptionDict(
+                                    value=DUCKING_ACTIVE_ALWAYS,
+                                    label="Always (except off / unavailable)",
+                                ),
+                            ],
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                    vol.Required(
+                        CONF_DUCKING_PHASE,
+                        default=(
+                            editing_rule.phase
+                            if editing_rule
+                            else DEFAULT_DUCKING_PHASE
+                        ),
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=[
+                                selector.SelectOptionDict(
+                                    value=DUCKING_PHASE_FULL_TURN,
+                                    label="Full turn (listening + reply + follow-ups)",
+                                ),
+                                selector.SelectOptionDict(
+                                    value=DUCKING_PHASE_LISTENING_ONLY,
+                                    label="Listening only (restore before reply)",
+                                ),
+                            ],
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                    vol.Optional(
+                        CONF_DUCKING_RESTORE_DELAY,
+                        default=(
+                            editing_rule.restore_delay
+                            if editing_rule
+                            else DEFAULT_DUCKING_RESTORE_DELAY
+                        ),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=MIN_DUCKING_RESTORE_DELAY,
+                            max=MAX_DUCKING_RESTORE_DELAY,
+                            step=0.5,
+                            mode=selector.NumberSelectorMode.BOX,
+                            unit_of_measurement="seconds",
+                        )
+                    ),
+                    vol.Optional(
+                        CONF_DUCKING_FADE_DURATION,
+                        default=(
+                            editing_rule.fade_duration
+                            if editing_rule
+                            else DEFAULT_DUCKING_FADE_DURATION
+                        ),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=MIN_DUCKING_FADE_DURATION,
+                            max=MAX_DUCKING_FADE_DURATION,
+                            step=0.5,
+                            mode=selector.NumberSelectorMode.BOX,
+                            unit_of_measurement="seconds",
+                        )
+                    ),
+                }
+            ),
         )

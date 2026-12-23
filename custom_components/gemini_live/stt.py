@@ -80,6 +80,7 @@ from .const import (
     DOMAIN,
     MINIMAL_THINKING_LEVEL,
     MINIMAL_THINKING_MODELS,
+    GEMINI_DUCKING_MANAGER_KEY,
     GEMINI_EXTERNAL_COORDINATOR_KEY,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
@@ -778,10 +779,19 @@ class LiveModelSTT(SpeechToTextEntity):
         started_at = time.monotonic()
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
         session_manager = entry_data[self.session_manager_key]
+        ducking_manager = entry_data.get(GEMINI_DUCKING_MANAGER_KEY)
+        config = {**self.entry.data, **self.entry.options}
         if device_id:
             if coordinator := entry_data.get(GEMINI_EXTERNAL_COORDINATOR_KEY):
                 coordinator.cancel_for_device(device_id)
             session_manager.adopt_pending_followup(conversation_id, device_id)
+        if ducking_manager is not None:
+            ducking_manager.start_turn(
+                self.hass,
+                config,
+                conversation_id=conversation_id,
+                device_id=device_id,
+            )
         if await session_manager.async_prepare_for_new_turn(conversation_id):
             _LOGGER.info(
                 "[turn=%s] stopped previous provider listener for conversation %s",
@@ -1588,6 +1598,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     # until the response inactivity timeout. The model's audio
                     # can safely queue in AudioStream while external VAD finishes.
                     await send_task
+                if ducking_manager is not None:
+                    ducking_manager.end_listening(self.hass, conversation_id)
                 if not input_transcript_parts:
                     try:
                         await asyncio.wait_for(
@@ -1671,6 +1683,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     # "no text recognized", which satellites treat as silence.
                     publish_task.cancel()
                     session_manager.retire_session(conversation_id)
+                    if ducking_manager is not None:
+                        ducking_manager.finish_turn(self.hass, conversation_id)
                     return SpeechResult(None, SpeechResultState.SUCCESS)
                 if receive_task in done:
                     if not send_task.done():
@@ -1742,6 +1756,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     # stream already ended; the result is the same.
                     publish_task.cancel()
                     session_manager.retire_session(conversation_id)
+                    if ducking_manager is not None:
+                        ducking_manager.finish_turn(self.hass, conversation_id)
                     return SpeechResult(None, SpeechResultState.SUCCESS)
                 if first_audio.is_set():
                     await publish_task
@@ -1774,6 +1790,8 @@ class LiveModelSTT(SpeechToTextEntity):
                 response_audio_stream.finish()
                 if response_text_stream is not None:
                     response_text_stream.finish()
+                if ducking_manager is not None:
+                    ducking_manager.end_listening(self.hass, conversation_id)
                 _LOGGER.debug(
                     "[turn=%s] session tasks complete send_done=%s receive_done=%s audio_sent=%s replied=%s",
                     turn_id,
@@ -1792,6 +1810,8 @@ class LiveModelSTT(SpeechToTextEntity):
                 "[turn=%s] connection closed before a usable model response arrived",
                 turn_id,
             )
+            if ducking_manager is not None:
+                ducking_manager.finish_turn(self.hass, conversation_id)
             return SpeechResult(None, SpeechResultState.ERROR)
 
         if first_audio.is_set():
@@ -1895,18 +1915,21 @@ class LiveModelSTT(SpeechToTextEntity):
         def set_final_result(completed_task: asyncio.Task[SpeechResult]) -> None:
             if result_future.done():
                 return
+            entry_data = self.hass.data.get(self.integration_domain, {}).get(
+                self.entry.entry_id, {}
+            )
+            ducking_manager = entry_data.get(GEMINI_DUCKING_MANAGER_KEY)
             try:
                 result_future.set_result(completed_task.result())
             except asyncio.CancelledError:
+                if ducking_manager is not None:
+                    ducking_manager.finish_turn(self.hass, conversation_id)
                 result_future.set_result(SpeechResult(None, SpeechResultState.ERROR))
             except Exception as exc:  # noqa: BLE001
                 if user_message := self._api_error_message(exc):
                     _report_api_error(
                         self.hass, self.entry, self.integration_domain, user_message
                     )
-                    entry_data = self.hass.data[self.integration_domain][
-                        self.entry.entry_id
-                    ]
                     entry_data[self.session_manager_key].complete_conversation(
                         conversation_id
                     )
@@ -1929,6 +1952,8 @@ class LiveModelSTT(SpeechToTextEntity):
                         SpeechResult(user_message, SpeechResultState.SUCCESS)
                     )
                 else:
+                    if ducking_manager is not None:
+                        ducking_manager.finish_turn(self.hass, conversation_id)
                     if _is_connection_closed_ok(exc):
                         _LOGGER.warning(
                             "%s connection closed before the audio turn finished",

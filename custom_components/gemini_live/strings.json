@@ -171,7 +171,8 @@
           "llm_hass_api": "LLM APIs",
           "transcribe_qwen": "Transcribe Qwen",
           "transcribe_elevenlabs": "Transcribe ElevenLabs",
-          "configure_external_speakers": "Configure external speaker routes"
+          "configure_external_speakers": "Configure external speaker routes",
+          "configure_volume_ducking": "Configure volume ducking"
         },
         "data_description": {
           "aws_access_key_id": "Use an IAM identity with permission to invoke the selected Bedrock model. Audio, text, Home Assistant tool schemas, and tool results are sent to Bedrock.",
@@ -194,7 +195,8 @@
           "llm_hass_api": "Choose the Home Assistant LLM APIs whose tools the live model may use. Select Assist for smart-home control and Memory Management for long-term memory.",
           "transcribe_qwen": "Stream the spoken-response transcript from Qwen into Home Assistant.",
           "transcribe_elevenlabs": "Stream the ElevenLabs agent's response text into Home Assistant. Disabling this gives the lowest reply-audio latency.",
-          "configure_external_speakers": "Open the multi-satellite speaker route manager after submitting to redirect spoken voice replies to external media players with playback-aware follow-up listening."
+          "configure_external_speakers": "Open the multi-satellite speaker route manager after submitting to redirect spoken voice replies to external media players with playback-aware follow-up listening.",
+          "configure_volume_ducking": "Open the per-satellite multi-player volume ducking manager after submitting to lower, mute, or pause media players during voice interactions."
         }
       },
       "external_speakers": {
@@ -224,6 +226,39 @@
           "follow_up_preannounce": "When using the default assist_satellite.start_conversation follow-up trigger, play the satellite's preannounce chime before listening.",
           "follow_up_action": "Optional domain.service action to re-open listening directly (for example esphome.respeaker_xvf3800_assistant_start_va). Leave empty to use assist_satellite.start_conversation with a short silent clip.",
           "emit_playback_events": "Fire gemini_live_external_speaker_playback_started and gemini_live_external_speaker_playback_finished Home Assistant events around external speaker playback (for example to animate a satellite LED ring)."
+        }
+      },
+      "volume_ducking": {
+        "title": "Volume ducking rules",
+        "description": "Configure media players to lower, mute, or pause during voice turns. Rules can be scoped per Assist satellite (overriding global rules for the same media player) or left blank to apply to all satellites.\n\n{rules_summary}",
+        "data": {
+          "action": "Action"
+        }
+      },
+      "volume_ducking_rule": {
+        "title": "Volume ducking rule",
+        "description": "Configure how one media player behaves during voice interactions. Volume is never raised when a player is already quieter than the ducking target, and user changes made while ducked are not overwritten.",
+        "data": {
+          "satellite_entity_id": "Assist satellite (optional)",
+          "media_player_entity_id": "Media player",
+          "mode": "Ducking mode",
+          "volume_level": "Target / relative volume (%)",
+          "min_volume": "Minimum volume floor (%)",
+          "active_states": "When to duck",
+          "phase": "Ducking duration",
+          "restore_delay": "Restore delay",
+          "fade_duration": "Fade duration"
+        },
+        "data_description": {
+          "satellite_entity_id": "Leave empty to apply to all satellites, or choose a specific satellite to configure this media player separately per satellite.",
+          "media_player_entity_id": "Media player, TV, or receiver to duck during voice turns.",
+          "mode": "Relative lowers to a percentage of the current volume; Absolute lowers to a fixed target (never louder); Mute mutes; Pause pauses playing media and resumes afterwards.",
+          "volume_level": "Used by Relative (% of current volume, e.g. 30% of 20% = 6%) and Absolute (target %).",
+          "min_volume": "Lower bound for Relative ducking so a speaker does not become completely silent.",
+          "active_states": "Playing Only ducks active playback; Playing or On also ducks TVs/AVRs reporting state 'on'; Always ducks any active state except off/unavailable/standby.",
+          "phase": "Full turn keeps the player ducked through the reply and follow-ups; Listening only restores right after speech capture ends (recommended if the player also plays the reply).",
+          "restore_delay": "Seconds to wait after playback/listening ends before restoring volume or playback.",
+          "fade_duration": "Seconds to smoothly step volume down and back up (0 = instant)."
         }
       }
     },

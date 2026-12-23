@@ -264,9 +264,9 @@ class TurnStore:
         self._audio: deque[
             tuple[str | None, str, bytes | AudioStream, Any | None]
         ] = deque(maxlen=100)
-        self._streaming_audio: deque[tuple[str | None, TextStream, AudioStream]] = (
-            deque(maxlen=100)
-        )
+        self._streaming_audio: deque[
+            tuple[str | None, TextStream, AudioStream, Any | None]
+        ] = deque(maxlen=100)
 
     def add_voice_turn(self, turn: PipelineTurn) -> None:
         """Store a voice turn for the conversation stage."""
@@ -293,14 +293,16 @@ class TurnStore:
             remaining_audio.append((entry_conv_id, text, audio, tracker))
         self._audio = remaining_audio
 
-        remaining_streaming: deque[tuple[str | None, TextStream, AudioStream]] = deque(
-            maxlen=100
-        )
-        for entry_conv_id, text_stream, audio_stream in self._streaming_audio:
+        remaining_streaming: deque[
+            tuple[str | None, TextStream, AudioStream, Any | None]
+        ] = deque(maxlen=100)
+        for entry_conv_id, text_stream, audio_stream, tracker in self._streaming_audio:
             if entry_conv_id == conversation_id:
                 audio_stream.finish()
                 continue
-            remaining_streaming.append((entry_conv_id, text_stream, audio_stream))
+            remaining_streaming.append(
+                (entry_conv_id, text_stream, audio_stream, tracker)
+            )
         self._streaming_audio = remaining_streaming
 
     def take_voice_turn(
@@ -349,17 +351,21 @@ class TurnStore:
         text: TextStream,
         audio: AudioStream,
         conversation_id: str | None = None,
+        *,
+        tracker: Any | None = None,
     ) -> None:
         """Store audio waiting for Home Assistant's streaming TTS input."""
-        self._streaming_audio.append((conversation_id, text, audio))
+        self._streaming_audio.append((conversation_id, text, audio, tracker))
         _LOGGER.debug(
             "Queued streaming audio for transcript prefix %r",
             text.text[:80],
         )
 
-    def take_streaming_audio(self, initial_text: str) -> AudioStream | None:
-        """Take streaming audio whose transcript matches the TTS input."""
-        for index, (_conv_id, text_stream, audio_stream) in enumerate(
+    def take_streaming_audio_with_tracker(
+        self, initial_text: str
+    ) -> tuple[AudioStream | None, Any | None]:
+        """Take streaming audio and optional tracker matching the TTS input."""
+        for index, (_conv_id, text_stream, audio_stream, tracker) in enumerate(
             self._streaming_audio
         ):
             transcript = text_stream.text
@@ -372,12 +378,17 @@ class TurnStore:
                     "Matched streaming audio for TTS input prefix %r",
                     initial_text[:80],
                 )
-                return audio_stream
+                return audio_stream, tracker
         _LOGGER.debug(
             "No streaming audio matched TTS input prefix %r",
             initial_text[:80],
         )
-        return None
+        return None, None
+
+    def take_streaming_audio(self, initial_text: str) -> AudioStream | None:
+        """Take streaming audio whose transcript matches the TTS input."""
+        audio, _tracker = self.take_streaming_audio_with_tracker(initial_text)
+        return audio
 
 
 @dataclass(slots=True)

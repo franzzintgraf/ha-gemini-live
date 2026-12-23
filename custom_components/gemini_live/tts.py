@@ -230,9 +230,11 @@ class GeminiLiveTTS(TextToSpeechEntity):
                 _LOGGER.debug("TTS listen-token message drain stopped early", exc_info=True)
             return _short_silence_response()
 
-        audio = turn_store.take_streaming_audio(initial_text)
+        if hasattr(turn_store, "take_streaming_audio_with_tracker"):
+            audio, tracker = turn_store.take_streaming_audio_with_tracker(initial_text)
+        else:
+            audio, tracker = turn_store.take_streaming_audio(initial_text), None
         message = initial_text
-        tracker = None
 
         if audio is None:
             message += "".join([chunk async for chunk in request.message_gen])

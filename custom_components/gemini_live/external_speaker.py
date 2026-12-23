@@ -295,6 +295,7 @@ class ExternalSpeakerCoordinator:
         follow_up_future: asyncio.Future[bool],
         response_timeout: float,
         turn_store: TurnStore | None = None,
+        ducking_manager: Any | None = None,
     ) -> asyncio.Task[Any]:
         """Start background external playback and optional deferred follow-up."""
         device_key = resolved_device_id or resolved_satellite_id
@@ -315,6 +316,7 @@ class ExternalSpeakerCoordinator:
             follow_up_future=follow_up_future,
             response_timeout=response_timeout,
             turn_store=turn_store,
+            ducking_manager=ducking_manager,
         )
         task_name = f"gemini_live external speaker delivery {device_key}"
         if hasattr(hass, "async_create_task"):
@@ -341,6 +343,7 @@ class ExternalSpeakerCoordinator:
         follow_up_future: asyncio.Future[bool],
         response_timeout: float,
         turn_store: TurnStore | None = None,
+        ducking_manager: Any | None = None,
     ) -> None:
         """Stream audio to the external speaker and re-open the mic if needed."""
         current_task = asyncio.current_task()
@@ -407,6 +410,8 @@ class ExternalSpeakerCoordinator:
                     if not pcm:
                         should_follow_up = await follow_up_future
                         _fire_finished("completed")
+                        if ducking_manager is not None:
+                            ducking_manager.finish_turn(hass, conversation_id)
                         if should_follow_up:
                             session_manager.clear_pending_followup(
                                 resolved_device_id, conversation_id
@@ -535,16 +540,27 @@ class ExternalSpeakerCoordinator:
                 should_follow_up,
             )
             if not should_follow_up:
-                if started_emitted:
+                has_ducking = (
+                    ducking_manager is not None
+                    and ducking_manager.has_active_players(conversation_id)
+                )
+                if started_emitted or has_ducking:
                     if remaining > 0:
                         await asyncio.sleep(remaining)
                     _fire_finished("completed")
+                if ducking_manager is not None:
+                    ducking_manager.finish_turn(hass, conversation_id)
                 return
 
             if remaining > 0:
                 await asyncio.sleep(remaining)
 
             _fire_finished("completed")
+
+            if ducking_manager is not None:
+                ducking_manager.hold_for_followup(
+                    hass, conversation_id, resolved_device_id
+                )
 
             if resolved_device_id:
                 session_manager.refresh_pending_followup(
@@ -582,11 +598,15 @@ class ExternalSpeakerCoordinator:
                 )
         except asyncio.CancelledError:
             _fire_finished("cancelled")
+            if ducking_manager is not None:
+                ducking_manager.finish_turn(hass, conversation_id)
             if isinstance(audio, AudioStream) and not tracker.started_event.is_set():
                 audio.finish()
             raise
         except Exception as exc:  # noqa: BLE001
             _fire_finished("error")
+            if ducking_manager is not None:
+                ducking_manager.finish_turn(hass, conversation_id)
             _LOGGER.warning(
                 "External speaker delivery failed for satellite %s -> %s: %s",
                 resolved_satellite_id,

@@ -55,6 +55,7 @@ from .const import (
     DOMAIN,
     MINIMAL_THINKING_LEVEL,
     MINIMAL_THINKING_MODELS,
+    GEMINI_DUCKING_MANAGER_KEY,
     GEMINI_EXTERNAL_COORDINATOR_KEY,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
@@ -701,6 +702,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
 
         voice_turn = turn_store.take_voice_turn(conversation_id, input_text)
         if voice_turn:
+            ducking_manager = entry_data.get(GEMINI_DUCKING_MANAGER_KEY)
+            if ducking_manager is not None:
+                ducking_manager.end_listening(self.hass, conversation_id)
             if voice_turn.complete_conversation:
                 session_manager.complete_conversation(conversation_id)
             user_transcript = input_text
@@ -756,6 +760,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     follow_up_future=follow_up_future,
                     response_timeout=response_timeout,
                     turn_store=turn_store,
+                    ducking_manager=ducking_manager,
                 )
                 try:
                     if voice_turn.assistant_text_stream is not None:
@@ -796,6 +801,15 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     conversation_id=conversation_id,
                     continue_conversation=False,
                 )
+            onboard_tracker = (
+                PlaybackTracker()
+                if (
+                    ducking_manager is not None
+                    and ducking_manager.has_active_players(conversation_id)
+                    and voice_turn.audio
+                )
+                else None
+            )
             if voice_turn.assistant_text_stream is not None:
                 if not isinstance(voice_turn.audio, AudioStream):
                     raise RuntimeError("Streaming transcript has no streaming audio")
@@ -803,6 +817,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     voice_turn.assistant_text_stream,
                     voice_turn.audio,
                     conversation_id=conversation_id,
+                    tracker=onboard_tracker,
                 )
 
                 async def transcript_deltas():
@@ -829,6 +844,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     assistant_text,
                     voice_turn.audio,
                     conversation_id=conversation_id,
+                    tracker=onboard_tracker,
                 )
                 chat_log.async_add_assistant_content_without_tools(
                     conversation.AssistantContent(
@@ -863,6 +879,30 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 {**self.entry.data, **self.entry.options}
             ),
         )
+        if voice_turn is not None:
+            ducking_manager = entry_data.get(GEMINI_DUCKING_MANAGER_KEY)
+            if ducking_manager is not None and ducking_manager.has_active_players(
+                conversation_id
+            ):
+                device_id = getattr(user_input, "device_id", None)
+                if onboard_tracker is not None:
+                    config = {**self.entry.data, **self.entry.options}
+                    ducking_manager.schedule_release_after_playback(
+                        self.hass,
+                        conversation_id=conversation_id,
+                        tracker=onboard_tracker,
+                        continue_conversation=continue_conversation,
+                        device_id=device_id,
+                        response_timeout=float(
+                            config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
+                        ),
+                    )
+                elif continue_conversation:
+                    ducking_manager.hold_for_followup(
+                        self.hass, conversation_id, device_id
+                    )
+                else:
+                    ducking_manager.finish_turn(self.hass, conversation_id)
         if voice_turn is not None and not continue_conversation:
             session_manager.retire_or_close(self.hass, conversation_id)
 
