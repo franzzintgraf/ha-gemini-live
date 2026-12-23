@@ -25,16 +25,21 @@ from .const import (
     CONF_FOLLOW_UP_PREANNOUNCE,
     CONF_MEDIA_PLAYER_ENTITY_ID,
     CONF_PLAYBACK_BUFFER,
+    CONF_PRE_BUFFER,
     CONF_SATELLITE_ENTITY_ID,
     DEFAULT_EMIT_PLAYBACK_EVENTS,
     DEFAULT_PLAYBACK_BUFFER,
+    DEFAULT_PRE_BUFFER,
     EVENT_EXTERNAL_SPEAKER_PLAYBACK_FINISHED,
     EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED,
     GEMINI_LIVE_LISTEN_TOKEN_PREFIX,
     MAX_PLAYBACK_BUFFER,
+    MAX_PRE_BUFFER,
     MIN_PLAYBACK_BUFFER,
+    MIN_PRE_BUFFER,
 )
-from .runtime import AudioStream, LiveSessionManager
+from .runtime import AudioStream, LiveSessionManager, TurnStore
+from .utils import pcm_to_wav
 
 _LOGGER = logging.getLogger(__name__)
 _ACTION_RE = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
@@ -59,6 +64,15 @@ def _clamp_playback_buffer(value: Any) -> float:
     return max(MIN_PLAYBACK_BUFFER, min(MAX_PLAYBACK_BUFFER, seconds))
 
 
+def _clamp_pre_buffer(value: Any) -> float:
+    """Convert and clamp an audio pre-buffer duration in seconds."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_PRE_BUFFER
+    return max(MIN_PRE_BUFFER, min(MAX_PRE_BUFFER, seconds))
+
+
 @dataclass(frozen=True, slots=True)
 class ExternalSpeakerRoute:
     """Mapping from one Assist satellite to an external media player."""
@@ -69,6 +83,7 @@ class ExternalSpeakerRoute:
     follow_up_action: str = ""
     follow_up_preannounce: bool = False
     emit_playback_events: bool = DEFAULT_EMIT_PLAYBACK_EVENTS
+    pre_buffer: float = DEFAULT_PRE_BUFFER
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the route for config entry storage."""
@@ -79,6 +94,7 @@ class ExternalSpeakerRoute:
             CONF_FOLLOW_UP_ACTION: self.follow_up_action,
             CONF_FOLLOW_UP_PREANNOUNCE: self.follow_up_preannounce,
             CONF_EMIT_PLAYBACK_EVENTS: self.emit_playback_events,
+            CONF_PRE_BUFFER: self.pre_buffer,
         }
 
     @classmethod
@@ -112,6 +128,9 @@ class ExternalSpeakerRoute:
             follow_up_preannounce=bool(data.get(CONF_FOLLOW_UP_PREANNOUNCE, False)),
             emit_playback_events=bool(
                 data.get(CONF_EMIT_PLAYBACK_EVENTS, DEFAULT_EMIT_PLAYBACK_EVENTS)
+            ),
+            pre_buffer=_clamp_pre_buffer(
+                data.get(CONF_PRE_BUFFER, DEFAULT_PRE_BUFFER)
             ),
         )
 
@@ -275,6 +294,7 @@ class ExternalSpeakerCoordinator:
         session_manager: LiveSessionManager,
         follow_up_future: asyncio.Future[bool],
         response_timeout: float,
+        turn_store: TurnStore | None = None,
     ) -> asyncio.Task[Any]:
         """Start background external playback and optional deferred follow-up."""
         device_key = resolved_device_id or resolved_satellite_id
@@ -294,6 +314,7 @@ class ExternalSpeakerCoordinator:
             session_manager=session_manager,
             follow_up_future=follow_up_future,
             response_timeout=response_timeout,
+            turn_store=turn_store,
         )
         task_name = f"gemini_live external speaker delivery {device_key}"
         if hasattr(hass, "async_create_task"):
@@ -319,6 +340,7 @@ class ExternalSpeakerCoordinator:
         session_manager: LiveSessionManager,
         follow_up_future: asyncio.Future[bool],
         response_timeout: float,
+        turn_store: TurnStore | None = None,
     ) -> None:
         """Stream audio to the external speaker and re-open the mic if needed."""
         current_task = asyncio.current_task()
@@ -349,6 +371,58 @@ class ExternalSpeakerCoordinator:
                 )
 
         try:
+            if route.emit_playback_events:
+                started_emitted = True
+                _fire_event(
+                    EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED,
+                    {
+                        "satellite_entity_id": resolved_satellite_id,
+                        "device_id": resolved_device_id,
+                        "media_player_entity_id": route.media_player_entity_id,
+                        "conversation_id": conversation_id,
+                    },
+                )
+
+            delivery_audio: bytes | AudioStream = audio
+            if isinstance(audio, AudioStream) and route.pre_buffer > 0:
+                sample_rate = audio.sample_rate or 24000
+                min_bytes = int(route.pre_buffer * sample_rate * 2)
+                pre_buf_started = time.monotonic()
+                completed_in_buffer = await audio.async_wait_for_buffer(
+                    min_bytes,
+                    timeout=max(route.pre_buffer + 5.0, 10.0),
+                )
+                _LOGGER.debug(
+                    "External speaker pre-buffer ready for %s -> %s: "
+                    "buffered_bytes=%d target_bytes=%d complete=%s waited=%.2fs",
+                    resolved_satellite_id,
+                    route.media_player_entity_id,
+                    audio._buffered_bytes,
+                    min_bytes,
+                    completed_in_buffer,
+                    time.monotonic() - pre_buf_started,
+                )
+                if completed_in_buffer:
+                    pcm = b"".join([chunk async for chunk in audio.async_chunks()])
+                    if not pcm:
+                        should_follow_up = await follow_up_future
+                        _fire_finished("completed")
+                        if should_follow_up:
+                            session_manager.clear_pending_followup(
+                                resolved_device_id, conversation_id
+                            )
+                            session_manager.retire_or_close(hass, conversation_id)
+                        return
+                    delivery_audio = pcm_to_wav(pcm, sample_rate)
+
+            if turn_store is not None:
+                turn_store.add_audio(
+                    external_token,
+                    delivery_audio,
+                    conversation_id=conversation_id,
+                    tracker=tracker,
+                )
+
             speak_started_at = time.monotonic()
             speak_task = asyncio.create_task(
                 hass.services.async_call(
@@ -425,18 +499,6 @@ class ExternalSpeakerCoordinator:
                 and speak_task.exception() is not None
             ):
                 speak_task.result()
-
-            if route.emit_playback_events:
-                started_emitted = True
-                _fire_event(
-                    EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED,
-                    {
-                        "satellite_entity_id": resolved_satellite_id,
-                        "device_id": resolved_device_id,
-                        "media_player_entity_id": route.media_player_entity_id,
-                        "conversation_id": conversation_id,
-                    },
-                )
 
             finish_timeout = max(response_timeout * 2, self.TTS_STREAM_FINISH_TIMEOUT)
             await asyncio.wait_for(

@@ -735,12 +735,6 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 follow_up_future: asyncio.Future[bool] = (
                     asyncio.get_running_loop().create_future()
                 )
-                turn_store.add_audio(
-                    external_token,
-                    voice_turn.audio,
-                    conversation_id=conversation_id,
-                    tracker=tracker,
-                )
                 coordinator = entry_data.get(GEMINI_EXTERNAL_COORDINATOR_KEY)
                 if coordinator is None:
                     coordinator = ExternalSpeakerCoordinator()
@@ -761,6 +755,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     session_manager=session_manager,
                     follow_up_future=follow_up_future,
                     response_timeout=response_timeout,
+                    turn_store=turn_store,
                 )
                 try:
                     if voice_turn.assistant_text_stream is not None:

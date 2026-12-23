@@ -210,6 +210,7 @@
         "data": {
           "satellite_entity_id": "Assist satellite",
           "media_player_entity_id": "External media player",
+          "pre_buffer": "Audio pre-buffer",
           "playback_buffer": "Playback tail buffer",
           "follow_up_preannounce": "Play preannounce chime before follow-up listening",
           "follow_up_action": "Custom follow-up action (optional)",
@@ -218,6 +219,7 @@
         "data_description": {
           "satellite_entity_id": "Voice satellite whose spoken responses should be redirected.",
           "media_player_entity_id": "Media player that will play the redirected responses via tts.speak.",
+          "pre_buffer": "Seconds of audio to buffer from the live model before starting playback on the external speaker. Set to 1.0–1.5 s to prevent stuttering on Music Assistant when no pre-announcement chime is used; set to 0 for lowest latency.",
           "playback_buffer": "Extra delay in seconds after audio duration finishes before re-opening the satellite microphone (useful for Music Assistant or speaker buffering).",
           "follow_up_preannounce": "When using the default assist_satellite.start_conversation follow-up trigger, play the satellite's preannounce chime before listening.",
           "follow_up_action": "Optional domain.service action to re-open listening directly (for example esphome.respeaker_xvf3800_assistant_start_va). Leave empty to use assist_satellite.start_conversation with a short silent clip.",

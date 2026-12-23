@@ -38,6 +38,7 @@ from .const import (
     CONF_MODEL,
     CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
     CONF_PLAYBACK_BUFFER,
+    CONF_PRE_BUFFER,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
     CONF_SATELLITE_ENTITY_ID,
@@ -60,6 +61,7 @@ from .const import (
     DEFAULT_MODEL,
     DEFAULT_OVERRIDE_DEFAULT_INSTRUCTIONS,
     DEFAULT_PLAYBACK_BUFFER,
+    DEFAULT_PRE_BUFFER,
     DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SEARCH_GROUNDING,
     DEFAULT_SUPPORT_BARGE_IN,
@@ -85,8 +87,10 @@ from .const import (
     PERSONAPLEX_DEFAULT_MODEL,
     PERSONAPLEX_DEFAULT_VOICE,
     MAX_PLAYBACK_BUFFER,
+    MAX_PRE_BUFFER,
     MAX_RESPONSE_TIMEOUT,
     MIN_PLAYBACK_BUFFER,
+    MIN_PRE_BUFFER,
     MIN_RESPONSE_TIMEOUT,
     PROVIDER_QWEN,
     PROVIDER_ELEVENLABS,
@@ -1045,10 +1049,15 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
                     f"(preannounce: {'on' if route.follow_up_preannounce else 'off'})"
                 )
             )
+            pre_buffer_label = (
+                f"pre-buffer: {route.pre_buffer:g}s, "
+                if route.pre_buffer > 0
+                else ""
+            )
             events_label = ", events: on" if route.emit_playback_events else ""
             summary_lines.append(
                 f"- {route.satellite_entity_id} -> {route.media_player_entity_id} "
-                f"(buffer: {route.playback_buffer:g}s, {mode}{events_label})"
+                f"({pre_buffer_label}buffer: {route.playback_buffer:g}s, {mode}{events_label})"
             )
             options.append(
                 selector.SelectOptionDict(
@@ -1122,6 +1131,9 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
                             CONF_EMIT_PLAYBACK_EVENTS, DEFAULT_EMIT_PLAYBACK_EVENTS
                         )
                     ),
+                    pre_buffer=float(
+                        user_input.get(CONF_PRE_BUFFER, DEFAULT_PRE_BUFFER)
+                    ),
                 )
                 excluded = {new_route.satellite_entity_id}
                 if self._editing_satellite_id:
@@ -1172,6 +1184,15 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
                 else DEFAULT_EMIT_PLAYBACK_EVENTS
             )
         )
+        pre_buffer_default = (
+            current_values.get(CONF_PRE_BUFFER, DEFAULT_PRE_BUFFER)
+            if current_values is not None
+            else (
+                editing_route.pre_buffer
+                if editing_route
+                else DEFAULT_PRE_BUFFER
+            )
+        )
         action_suggested = (
             current_values.get(CONF_FOLLOW_UP_ACTION, "")
             if current_values is not None
@@ -1205,6 +1226,18 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
                         selector.NumberSelectorConfig(
                             min=MIN_PLAYBACK_BUFFER,
                             max=MAX_PLAYBACK_BUFFER,
+                            step=0.5,
+                            mode=selector.NumberSelectorMode.BOX,
+                            unit_of_measurement="seconds",
+                        )
+                    ),
+                    vol.Optional(
+                        CONF_PRE_BUFFER,
+                        default=pre_buffer_default,
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=MIN_PRE_BUFFER,
+                            max=MAX_PRE_BUFFER,
                             step=0.5,
                             mode=selector.NumberSelectorMode.BOX,
                             unit_of_measurement="seconds",

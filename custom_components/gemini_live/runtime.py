@@ -92,6 +92,7 @@ class AudioStream:
         )
         self._can_produce = asyncio.Event()
         self._can_produce.set()
+        self._data_available = asyncio.Event()
         self._interrupt_callbacks: set[Callable[[], None]] = set()
 
     async def add_chunk(self, chunk: bytes) -> None:
@@ -115,6 +116,7 @@ class AudioStream:
             return
         self._buffered_bytes += len(chunk)
         self._queue.put_nowait(chunk)
+        self._data_available.set()
 
     def finish(self) -> None:
         """Signal that no more audio chunks will arrive."""
@@ -122,6 +124,43 @@ class AudioStream:
             self._finished = True
             self._queue.put_nowait(None)
             self._can_produce.set()
+            self._data_available.set()
+
+    async def async_wait_for_buffer(
+        self, min_bytes: int, *, timeout: float | None = None
+    ) -> bool:
+        """Wait until at least ``min_bytes`` are buffered or the stream finishes.
+
+        Returns ``True`` if the stream finished completely while waiting,
+        ``False`` otherwise (threshold reached or timeout elapsed).
+        """
+        if min_bytes <= 0:
+            return self._finished
+        target_bytes = min_bytes
+        if self._backpressure and self._max_buffer_bytes is not None:
+            target_bytes = min(min_bytes, self._max_buffer_bytes)
+        deadline = (
+            asyncio.get_running_loop().time() + timeout
+            if timeout is not None
+            else None
+        )
+        while not self._finished and self._buffered_bytes < target_bytes:
+            self._data_available.clear()
+            if self._finished or self._buffered_bytes >= target_bytes:
+                break
+            if deadline is not None:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(
+                        self._data_available.wait(), timeout=remaining
+                    )
+                except TimeoutError:
+                    break
+            else:
+                await self._data_available.wait()
+        return self._finished
 
     def interrupt(self) -> None:
         """Discard queued audio without ending the stream.

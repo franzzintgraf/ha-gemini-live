@@ -27,6 +27,7 @@ from gemini_live.const import (
     CONF_MEDIA_PLAYER_ENTITY_ID,
     CONF_MODEL,
     CONF_PLAYBACK_BUFFER,
+    CONF_PRE_BUFFER,
     CONF_PROVIDER,
     CONF_SATELLITE_ENTITY_ID,
     CONF_VOICE,
@@ -214,18 +215,21 @@ def test_parse_and_deduplicate_routes_and_clamp_buffer() -> None:
                 CONF_SATELLITE_ENTITY_ID: SAT_1,
                 CONF_MEDIA_PLAYER_ENTITY_ID: MP_1,
                 CONF_PLAYBACK_BUFFER: -5,
+                CONF_PRE_BUFFER: -1,
                 CONF_FOLLOW_UP_ACTION: "bad action",
             },
             {
                 CONF_SATELLITE_ENTITY_ID: SAT_2,
                 CONF_MEDIA_PLAYER_ENTITY_ID: MP_2,
                 CONF_PLAYBACK_BUFFER: 99,
+                CONF_PRE_BUFFER: 99,
                 CONF_FOLLOW_UP_PREANNOUNCE: True,
             },
             {
                 CONF_SATELLITE_ENTITY_ID: SAT_1,
                 CONF_MEDIA_PLAYER_ENTITY_ID: "media_player.updated",
                 CONF_PLAYBACK_BUFFER: 1.5,
+                CONF_PRE_BUFFER: 1.5,
             },
             "invalid",
             {CONF_SATELLITE_ENTITY_ID: SAT_1},
@@ -234,10 +238,12 @@ def test_parse_and_deduplicate_routes_and_clamp_buffer() -> None:
     assert len(routes) == 2
     assert routes[0].satellite_entity_id == SAT_2
     assert routes[0].playback_buffer == 15.0
+    assert routes[0].pre_buffer == 10.0
     assert routes[0].follow_up_preannounce is True
     assert routes[1].satellite_entity_id == SAT_1
     assert routes[1].media_player_entity_id == "media_player.updated"
     assert routes[1].playback_buffer == 1.5
+    assert routes[1].pre_buffer == 1.5
     assert routes[1].follow_up_action == ""
 
 
@@ -488,6 +494,154 @@ async def test_silent_response_and_typed_turn_are_not_redirected(monkeypatch) ->
     assert hass.services.calls == []
     await coordinator.async_close_all()
     await manager.async_close_all()
+
+
+@pytest.mark.asyncio
+async def test_audio_stream_wait_for_buffer() -> None:
+    # 1) Waits until min_bytes arrives while streaming (returns False)
+    stream = AudioStream(max_buffer_bytes=None, sample_rate=24000)
+    waiter = asyncio.create_task(stream.async_wait_for_buffer(100, timeout=1.0))
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    await stream.add_chunk(b"\x01" * 40)
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    await stream.add_chunk(b"\x01" * 60)
+    assert await asyncio.wait_for(waiter, timeout=1.0) is False
+
+    # 2) Returns True early when finish() is called before min_bytes
+    short_stream = AudioStream(max_buffer_bytes=None, sample_rate=24000)
+    short_waiter = asyncio.create_task(
+        short_stream.async_wait_for_buffer(500, timeout=1.0)
+    )
+    await short_stream.add_chunk(b"\x02" * 20)
+    short_stream.finish()
+    assert await asyncio.wait_for(short_waiter, timeout=1.0) is True
+
+    # 3) Caps target at max_buffer_bytes under barge-in backpressure (no deadlock)
+    bp_stream = AudioStream(
+        max_buffer_bytes=100, pause_before_consumer=True, sample_rate=16000
+    )
+    bp_waiter = asyncio.create_task(bp_stream.async_wait_for_buffer(1000, timeout=1.0))
+    await bp_stream.add_chunk(b"\x03" * 100)
+    assert await asyncio.wait_for(bp_waiter, timeout=1.0) is False
+
+
+@pytest.mark.asyncio
+async def test_external_speaker_pre_buffer_short_and_streaming() -> None:
+    coord = ExternalSpeakerCoordinator()
+    mgr = LiveSessionManager(idle_timeout=None)
+
+    # 1) Short stream finishes during pre-buffer -> finite WAV bytes in turn_store
+    short_store = TurnStore()
+    received_short = []
+    short_tracker = PlaybackTracker()
+
+    async def handle_short(domain, service, data, _target, _blocking):
+        if domain == "tts" and service == "speak":
+            audio, tracker = short_store.take_audio_with_tracker(data["message"])
+            received_short.append(audio)
+            assert tracker is short_tracker
+            tracker.mark_started()
+            tracker.set_duration(wav_duration_seconds(audio))
+            tracker.mark_finished()
+
+    h_short = _FakeHass(service_handler=handle_short)
+    short_stream = AudioStream(max_buffer_bytes=None, sample_rate=24000)
+    pcm_short = b"\x01\x00" * 240  # 10 ms at 24 kHz
+    await short_stream.add_chunk(pcm_short)
+    short_stream.finish()
+    fut_short = asyncio.get_running_loop().create_future()
+    fut_short.set_result(False)
+
+    t_short = coord.schedule_delivery(
+        h_short,
+        route=ExternalSpeakerRoute(SAT_1, MP_1, playback_buffer=0.0, pre_buffer=1.0),
+        resolved_satellite_id=SAT_1,
+        resolved_device_id=DEV_1,
+        tts_entity_id=TTS_ENTITY_ID,
+        external_token="-- gemini live -- ext-pre-short",
+        audio=short_stream,
+        tracker=short_tracker,
+        conversation_id="conv-pre-short",
+        session_manager=mgr,
+        follow_up_future=fut_short,
+        response_timeout=30.0,
+        turn_store=short_store,
+    )
+    await asyncio.wait_for(t_short, timeout=2.0)
+    assert len(received_short) == 1
+    assert isinstance(received_short[0], bytes)
+    with wave.open(io.BytesIO(received_short[0]), "rb") as w:
+        assert w.getframerate() == 24000
+        assert w.readframes(w.getnframes()) == pcm_short
+
+    # 2) Long stream hits pre-buffer while still open -> tts.speak starts before finish
+    long_store = TurnStore()
+    received_long = []
+    speak_started = asyncio.Event()
+    long_tracker = PlaybackTracker()
+
+    async def handle_long(domain, service, data, _target, _blocking):
+        if domain == "tts" and service == "speak":
+            audio, tracker = long_store.take_audio_with_tracker(data["message"])
+            received_long.append(audio)
+            speak_started.set()
+            tracker.mark_started()
+            chunks = [chunk async for chunk in audio.async_chunks()]
+            tracker.add_pcm_bytes(sum(len(c) for c in chunks), 24000)
+            tracker.mark_finished()
+
+    h_long = _FakeHass(service_handler=handle_long)
+    long_stream = AudioStream(max_buffer_bytes=None, sample_rate=24000)
+    # 0.5 s at 24 kHz mono 16-bit = 24000 bytes
+    fut_long = asyncio.get_running_loop().create_future()
+    fut_long.set_result(False)
+    t_long = coord.schedule_delivery(
+        h_long,
+        route=ExternalSpeakerRoute(
+            SAT_1,
+            MP_1,
+            playback_buffer=0.0,
+            pre_buffer=0.5,
+            emit_playback_events=True,
+        ),
+        resolved_satellite_id=SAT_1,
+        resolved_device_id=DEV_1,
+        tts_entity_id=TTS_ENTITY_ID,
+        external_token="-- gemini live -- ext-pre-long",
+        audio=long_stream,
+        tracker=long_tracker,
+        conversation_id="conv-pre-long",
+        session_manager=mgr,
+        follow_up_future=fut_long,
+        response_timeout=30.0,
+        turn_store=long_store,
+    )
+    await long_stream.add_chunk(b"\x02\x00" * 6000)
+    await asyncio.sleep(0.05)
+    assert not speak_started.is_set()
+    # playback_started must fire immediately before pre-buffering completes.
+    assert [e[0] for e in h_long.bus.events] == [
+        EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED
+    ]
+    await long_stream.add_chunk(b"\x02\x00" * 6000)
+    await asyncio.wait_for(speak_started.wait(), timeout=1.0)
+    assert isinstance(received_long[0], AudioStream)
+    await long_stream.add_chunk(b"\x02\x00" * 1000)
+    long_stream.finish()
+    await asyncio.wait_for(t_long, timeout=2.0)
+    assert [e[0] for e in h_long.bus.events] == [
+        EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED,
+        EVENT_EXTERNAL_SPEAKER_PLAYBACK_FINISHED,
+    ]
+    assert h_long.bus.events[1][1]["reason"] == "completed"
+    assert h_long.timeline.index(
+        ("event", EVENT_EXTERNAL_SPEAKER_PLAYBACK_STARTED)
+    ) < h_long.timeline.index(("service", "tts.speak"))
+
+    await coord.async_close_all()
+    await mgr.async_close_all()
 
 
 @pytest.mark.asyncio
@@ -863,6 +1017,7 @@ async def test_options_flow_manages_multiple_routes_and_reconfigure_preserves(
             CONF_SATELLITE_ENTITY_ID: SAT_1,
             CONF_MEDIA_PLAYER_ENTITY_ID: "media_player.new_living_room",
             CONF_PLAYBACK_BUFFER: 3.0,
+            CONF_PRE_BUFFER: 1.5,
             CONF_FOLLOW_UP_ACTION: "",
             CONF_FOLLOW_UP_PREANNOUNCE: True,
             CONF_EMIT_PLAYBACK_EVENTS: True,
@@ -875,7 +1030,7 @@ async def test_options_flow_manages_multiple_routes_and_reconfigure_preserves(
     saved = await flow.async_step_external_speakers({"action": "save"})
     assert saved["data"][CONF_EXTERNAL_SPEAKER_ROUTES] == [
         ExternalSpeakerRoute(
-            SAT_1, "media_player.new_living_room", 3.0, "", True, True
+            SAT_1, "media_player.new_living_room", 3.0, "", True, True, 1.5
         ).to_dict()
     ]
     assert CONF_CONFIGURE_EXTERNAL_SPEAKERS not in saved["data"]
