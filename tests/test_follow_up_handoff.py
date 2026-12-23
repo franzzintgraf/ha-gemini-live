@@ -261,3 +261,88 @@ def test_personaplex_does_not_offer_follow_up_setting():
     assert CONF_FOLLOW_UP_ONLY_AFTER_QUESTION not in [
         marker.schema for marker in _provider_schema(PROVIDER_PERSONAPLEX).schema
     ]
+
+
+def test_add_response_language_instruction_formats_known_and_empty_locales():
+    from gemini_live.stt import _add_response_language_instruction
+
+    assert _add_response_language_instruction("Base", "") == "Base"
+    assert _add_response_language_instruction("Base", None) == "Base"
+    de_de = _add_response_language_instruction("Base", "de-DE")
+    assert "German (de-DE)" in de_de
+    de = _add_response_language_instruction("Base", "de")
+    assert "German (de)" in de
+    assert "even if tool outputs" in de
+
+
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("custom_text", ["", "Du bist ein deutscher Assistent."])
+async def test_voice_and_text_language_instruction_and_override(override, custom_text):
+    from gemini_live.const import (
+        CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
+        CONF_SEARCH_GROUNDING,
+        CONF_SPEECH_LANGUAGE,
+        CONF_SYSTEM_INSTRUCTION,
+    )
+    from gemini_live.stt import END_CONVERSATION_TOOL_NAME, _add_response_language_instruction  # noqa: F401
+
+    hass = FakeHass()
+    entry_data = {
+        "api_key": "k",
+        CONF_LLM_HASS_API: [],
+        CONF_SPEECH_LANGUAGE: "de-DE",
+        CONF_SEARCH_GROUNDING: True,
+        CONF_FOLLOW_UP_ONLY_AFTER_QUESTION: True,
+        CONF_SYSTEM_INSTRUCTION: custom_text,
+        CONF_OVERRIDE_DEFAULT_INSTRUCTIONS: override,
+    }
+    entity, manager, _turns = _make_entity(hass, entry_data, GeminiLiveSTT)
+    voice_session = FollowUpReply()
+    voice_session.release_gate.set()
+    voice_client = ScriptedClient(voice_session)
+    _bind_client(entity, voice_client)
+    mic = MicStream()
+    mic.put(MIC_CHUNK)
+    mic.close()
+    await asyncio.wait_for(
+        entity._async_run_audio_stream_sdk(
+            _metadata(),
+            mic.chunks(),
+            "k",
+            "gemini-4-live",
+            "de-de-advisor-10",
+            custom_text,
+            False,
+            True,
+            False,
+            asyncio.Future(),
+            CONVERSATION_ID,
+            None,
+        ),
+        2,
+    )
+
+    agent = GeminiLiveConversationAgent(hass, entity.entry)
+    _llm_api, text_tools, text_instruction = await agent._async_get_llm_api(
+        SimpleNamespace(language="en")
+    )
+    voice_instruction = voice_client.captured_config.system_instruction
+    voice_tool_names = [t.name for t in voice_client.captured_config.tools]
+    text_tool_names = [t.name for t in text_tools]
+
+    expect_override = override and bool(custom_text)
+    for instruction, tool_names in (
+        (voice_instruction, voice_tool_names),
+        (text_instruction, text_tool_names),
+    ):
+        assert END_CONVERSATION_TOOL_NAME in tool_names
+        assert "keep_listening" in tool_names
+        if expect_override:
+            assert instruction == custom_text
+            assert "Always respond in German (de-DE)" not in instruction
+            assert "You MUST call end_conversation" not in instruction
+            assert "Google Search grounding" not in instruction
+        else:
+            assert "Always respond in German (de-DE)" in instruction
+            assert END_CONVERSATION_TOOL_NAME in instruction
+    await manager.async_close_all()

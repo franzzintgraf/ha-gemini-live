@@ -887,3 +887,28 @@ async def test_gemini_client_async_close_and_cache_reuse(monkeypatch):
     created[1].aio.aclose.assert_awaited_once()
     assert created[1].close_calls == 1
     assert entry_data[GEMINI_CLIENT_KEY][1] is replaced
+
+
+@pytest.mark.parametrize(
+    ("speech_language", "voice", "use_extended_voices", "expected"),
+    [
+        ("de", "de-de-advisor-10", True, "de-DE"),
+        ("de", "de-at-narrator-1", True, "de-AT"),
+        ("de", "Puck", False, "de-DE"),
+        ("de", "en-gb-storyteller-4", True, "de-DE"),
+        ("de-CH", "de-de-advisor-10", True, "de-CH"),
+        ("", "de-de-advisor-10", True, None),
+    ],
+)
+def test_gemini_config_normalizes_speech_language_to_bcp47(
+    speech_language, voice, use_extended_voices, expected
+):
+    config = _gemini_config(
+        _make_config(
+            model="gemini-4-live",
+            voice=voice,
+            speech_language=speech_language,
+            use_extended_voices=use_extended_voices,
+        )
+    )
+    assert config["speech_config"].get("language_code") == expected

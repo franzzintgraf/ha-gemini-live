@@ -26,6 +26,69 @@ from .const import (
 from .live import LiveConfig, LiveEvent, LiveTool, LiveToolCall, LiveToolResponse
 
 _JSON_ESCAPE_RE = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})')
+_VOICE_LOCALE_RE = re.compile(r"^([a-zA-Z]{2,3})-([a-zA-Z]{2})(?:-|$)")
+
+_DEFAULT_SPEECH_REGIONS: dict[str, str] = {
+    "ar": "ar-EG",
+    "bg": "bg-BG",
+    "bn": "bn-IN",
+    "ca": "ca-ES",
+    "cmn": "cmn-CN",
+    "cs": "cs-CZ",
+    "da": "da-DK",
+    "de": "de-DE",
+    "el": "el-GR",
+    "en": "en-US",
+    "es": "es-ES",
+    "fi": "fi-FI",
+    "fil": "fil-PH",
+    "fr": "fr-FR",
+    "gu": "gu-IN",
+    "he": "he-IL",
+    "hi": "hi-IN",
+    "hr": "hr-HR",
+    "hu": "hu-HU",
+    "id": "id-ID",
+    "it": "it-IT",
+    "ja": "ja-JP",
+    "kn": "kn-IN",
+    "ko": "ko-KR",
+    "ml": "ml-IN",
+    "mr": "mr-IN",
+    "ms": "ms-MY",
+    "nb": "nb-NO",
+    "nl": "nl-NL",
+    "pl": "pl-PL",
+    "pt": "pt-BR",
+    "ro": "ro-RO",
+    "ru": "ru-RU",
+    "sk": "sk-SK",
+    "sv": "sv-SE",
+    "ta": "ta-IN",
+    "te": "te-IN",
+    "th": "th-TH",
+    "tr": "tr-TR",
+    "uk": "uk-UA",
+    "ur": "ur-PK",
+    "vi": "vi-VN",
+}
+
+
+def _normalize_speech_language(
+    speech_language: str, voice: str = "", use_extended_voices: bool = False
+) -> str:
+    """Promote bare language tags to full BCP-47 locales for Gemini Live."""
+    cleaned = speech_language.strip()
+    if not cleaned:
+        return ""
+    if "-" in cleaned:
+        return cleaned
+    lang = cleaned.casefold()
+    if use_extended_voices and voice:
+        if match := _VOICE_LOCALE_RE.match(voice):
+            if match.group(1).casefold() == lang:
+                return f"{match.group(1).lower()}-{match.group(2).upper()}"
+    return _DEFAULT_SPEECH_REGIONS.get(lang, cleaned)
 
 _SUPPORTED_SCHEMA_KEYS = {
     "type",
@@ -396,7 +459,11 @@ def _gemini_config(config: LiveConfig) -> dict[str, Any]:
 
     speech_config: dict[str, Any] = {"voice_config": voice_config}
     if config.speech_language and config.model in SPEECH_LANGUAGE_MODELS:
-        speech_config["language_code"] = config.speech_language
+        speech_config["language_code"] = _normalize_speech_language(
+            config.speech_language,
+            config.voice,
+            config.use_extended_voices,
+        )
 
     result: dict[str, Any] = {
         "response_modalities": ["AUDIO"],

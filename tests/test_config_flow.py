@@ -563,3 +563,35 @@ def test_affective_dialog_setting_persists_through_reconfigure() -> None:
     )
 
     assert result[CONF_AFFECTIVE_DIALOG] is True
+
+
+def test_override_default_instructions_and_multiline_system_instruction() -> None:
+    from gemini_live.const import (
+        CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
+        CONF_SYSTEM_INSTRUCTION,
+        PROVIDER_ELEVENLABS,
+        PROVIDER_NOVA,
+        PROVIDER_QWEN,
+    )
+
+    for provider in (
+        PROVIDER_GEMINI,
+        PROVIDER_OPENAI,
+        PROVIDER_QWEN,
+        PROVIDER_NOVA,
+        PROVIDER_ELEVENLABS,
+    ):
+        schema = _provider_schema(provider)
+        keys = [marker.schema for marker in schema.schema]
+        assert CONF_OVERRIDE_DEFAULT_INSTRUCTIONS in keys
+        marker = next(
+            m for m in schema.schema if m.schema == CONF_OVERRIDE_DEFAULT_INSTRUCTIONS
+        )
+        assert marker.default() is False
+        sys_selector = _validator(schema, CONF_SYSTEM_INSTRUCTION)
+        assert sys_selector.config.get("multiline") is True
+
+    personaplex_keys = [
+        marker.schema for marker in _provider_schema(PROVIDER_PERSONAPLEX).schema
+    ]
+    assert CONF_OVERRIDE_DEFAULT_INSTRUCTIONS not in personaplex_keys

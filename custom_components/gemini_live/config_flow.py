@@ -29,6 +29,7 @@ from .const import (
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_MODEL,
+    CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
@@ -46,6 +47,7 @@ from .const import (
     DEFAULT_ENABLE_SOUND_RESPONSES,
     DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION,
     DEFAULT_MODEL,
+    DEFAULT_OVERRIDE_DEFAULT_INSTRUCTIONS,
     DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SEARCH_GROUNDING,
     DEFAULT_SUPPORT_BARGE_IN,
@@ -426,7 +428,12 @@ def _provider_schema(
         vol.Optional(
             CONF_SYSTEM_INSTRUCTION,
             description={"suggested_value": current.get(CONF_SYSTEM_INSTRUCTION, "")},
-        ): str,
+        ): selector.TextSelector(
+            selector.TextSelectorConfig(
+                type=selector.TextSelectorType.TEXT,
+                multiline=True,
+            )
+        ),
         vol.Optional(
             CONF_DETAILED_LOGGING,
             default=current.get(CONF_DETAILED_LOGGING, False),
@@ -449,6 +456,15 @@ def _provider_schema(
         ),
     }
     if not is_personaplex:
+        fields[
+            vol.Optional(
+                CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
+                default=current.get(
+                    CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
+                    DEFAULT_OVERRIDE_DEFAULT_INSTRUCTIONS,
+                ),
+            )
+        ] = selector.BooleanSelector()
         fields[
             vol.Optional(
                 CONF_ENABLE_SOUND_RESPONSES,

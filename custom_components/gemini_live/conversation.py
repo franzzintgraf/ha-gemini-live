@@ -28,6 +28,7 @@ from .const import (
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_MODEL,
+    CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
@@ -40,6 +41,7 @@ from .const import (
     CONF_SPEECH_LANGUAGE,
     CONF_USE_EXTENDED_VOICES,
     DEFAULT_AFFECTIVE_DIALOG,
+    DEFAULT_OVERRIDE_DEFAULT_INSTRUCTIONS,
     DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_THINKING_LEVEL,
@@ -76,6 +78,7 @@ from .stt import (
     KEEP_LISTENING_TOOL_NAME,
     _add_end_conversation_instruction,
     _add_end_conversation_tool,
+    _add_response_language_instruction,
     follow_up_only_after_question,
     _add_search_tool_instruction,
     _async_load_selected_llm_apis,
@@ -195,7 +198,20 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
     ) -> tuple[llm.APIInstance | None, list[LiveTool], str]:
         """Load HA Assist tools and the final live-model instruction."""
         config = {**self.entry.data, **self.entry.options}
-        custom_instruction = config.get(CONF_SYSTEM_INSTRUCTION, "")
+        trimmed_custom_instruction = config.get(CONF_SYSTEM_INSTRUCTION, "").strip()
+        override_default_instructions = bool(
+            config.get(
+                CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
+                DEFAULT_OVERRIDE_DEFAULT_INSTRUCTIONS,
+            )
+        )
+        use_custom_override = override_default_instructions and bool(
+            trimmed_custom_instruction
+        )
+        effective_language = (
+            config.get(CONF_SPEECH_LANGUAGE, "").strip()
+            or (getattr(llm_context, "language", "") or "").strip()
+        )
         sound_responses_enabled = bool(
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
@@ -214,7 +230,27 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     DEFAULT_ENCOURAGE_WEB_SEARCH,
                 )
             )
-        system_instruction = custom_instruction or self.default_system_instruction
+        system_instruction = (
+            trimmed_custom_instruction or self.default_system_instruction
+        )
+
+        def _finalize_instruction(
+            instruction: str, tools_for_search: list[llm.Tool]
+        ) -> str:
+            if use_custom_override:
+                return instruction
+            instruction = _add_search_tool_instruction(
+                instruction,
+                tools_for_search,
+                encourage_web_search,
+                native_search_grounding=self.supports_search_grounding,
+            )
+            instruction = _add_end_conversation_instruction(
+                instruction,
+                enable_sound_responses=sound_responses_enabled,
+                keep_listening=keep_listening,
+            )
+            return _add_response_language_instruction(instruction, effective_language)
 
         api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
         if not api_ids:
@@ -223,17 +259,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 enable_sound_responses=sound_responses_enabled,
                 keep_listening=keep_listening,
             )
-            system_instruction = _add_search_tool_instruction(
-                system_instruction,
-                [],
-                encourage_web_search,
-                native_search_grounding=self.supports_search_grounding,
-            )
-            system_instruction = _add_end_conversation_instruction(
-                system_instruction,
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
-            )
+            system_instruction = _finalize_instruction(system_instruction, [])
             return None, live_tools, system_instruction
 
         try:
@@ -241,22 +267,14 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 self.hass, api_ids, llm_context
             )
             api_prompt = llm_api.api_prompt
-            if custom_instruction:
-                system_instruction = f"{custom_instruction}\n\n{api_prompt}"
+            if trimmed_custom_instruction:
+                system_instruction = f"{trimmed_custom_instruction}\n\n{api_prompt}"
             else:
                 system_instruction = (
                     self.default_system_instruction + "\n\n" + api_prompt
                 )
-            system_instruction = _add_search_tool_instruction(
-                system_instruction,
-                llm_api.tools,
-                encourage_web_search,
-                native_search_grounding=self.supports_search_grounding,
-            )
-            system_instruction = _add_end_conversation_instruction(
-                system_instruction,
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
+            system_instruction = _finalize_instruction(
+                system_instruction, llm_api.tools
             )
 
             live_tools = _add_end_conversation_tool(
@@ -286,17 +304,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 enable_sound_responses=sound_responses_enabled,
                 keep_listening=keep_listening,
             )
-            system_instruction = _add_search_tool_instruction(
-                system_instruction,
-                [],
-                encourage_web_search,
-                native_search_grounding=self.supports_search_grounding,
-            )
-            system_instruction = _add_end_conversation_instruction(
-                system_instruction,
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
-            )
+            system_instruction = _finalize_instruction(system_instruction, [])
             return (
                 None,
                 live_tools,

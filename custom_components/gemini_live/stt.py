@@ -50,6 +50,7 @@ from .const import (
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_MODEL,
+    CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
@@ -71,6 +72,7 @@ from .const import (
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
     DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION,
+    DEFAULT_OVERRIDE_DEFAULT_INSTRUCTIONS,
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_SEARCH_GROUNDING,
     DOMAIN,
@@ -489,6 +491,63 @@ def _add_end_conversation_instruction(
     return instruction
 
 
+_LANGUAGE_NAMES: dict[str, str] = {
+    "ar": "Arabic",
+    "bg": "Bulgarian",
+    "bn": "Bengali",
+    "ca": "Catalan",
+    "cmn": "Mandarin Chinese",
+    "cs": "Czech",
+    "da": "Danish",
+    "de": "German",
+    "el": "Greek",
+    "en": "English",
+    "es": "Spanish",
+    "fi": "Finnish",
+    "fil": "Filipino",
+    "fr": "French",
+    "he": "Hebrew",
+    "hi": "Hindi",
+    "hr": "Croatian",
+    "hu": "Hungarian",
+    "id": "Indonesian",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "nb": "Norwegian",
+    "nl": "Dutch",
+    "nn": "Norwegian",
+    "pl": "Polish",
+    "pt": "Portuguese",
+    "ro": "Romanian",
+    "ru": "Russian",
+    "sk": "Slovak",
+    "sv": "Swedish",
+    "th": "Thai",
+    "tr": "Turkish",
+    "uk": "Ukrainian",
+    "vi": "Vietnamese",
+    "zh": "Chinese",
+}
+
+
+def _add_response_language_instruction(
+    system_instruction: str, language: str | None
+) -> str:
+    """Append an explicit response-language directive when a locale is known."""
+    tag = (language or "").strip()
+    if not tag:
+        return system_instruction
+    primary = tag.split("-", 1)[0].casefold()
+    label = f"{name} ({tag})" if (name := _LANGUAGE_NAMES.get(primary)) else tag
+    return (
+        f"{system_instruction}\n\n"
+        f"Always respond in {label} unless the user explicitly asks you to switch "
+        "to another language, even if tool outputs, entity names, or search "
+        "results are in another language."
+    )
+
+
 def _add_search_tool_instruction(
     system_instruction: str,
     tools: list[llm.Tool],
@@ -716,8 +775,24 @@ class LiveModelSTT(SpeechToTextEntity):
 
         llm_api: llm.APIInstance | None = None
         ha_tools: list[llm.Tool] = []
-        system_instruction = custom_instruction or self.default_system_instruction
+        trimmed_custom_instruction = custom_instruction.strip()
         config = {**self.entry.data, **self.entry.options}
+        override_default_instructions = bool(
+            config.get(
+                CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
+                DEFAULT_OVERRIDE_DEFAULT_INSTRUCTIONS,
+            )
+        )
+        use_custom_override = override_default_instructions and bool(
+            trimmed_custom_instruction
+        )
+        effective_language = (
+            config.get(CONF_SPEECH_LANGUAGE, "").strip()
+            or (metadata.language or "").strip()
+        )
+        system_instruction = (
+            trimmed_custom_instruction or self.default_system_instruction
+        )
         response_inactivity_timeout = float(
             config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
         )
@@ -747,17 +822,18 @@ class LiveModelSTT(SpeechToTextEntity):
                 ha_tools = llm_api.tools
 
                 api_prompt = llm_api.api_prompt
-                if custom_instruction:
-                    system_instruction = f"{custom_instruction}\n\n{api_prompt}"
+                if trimmed_custom_instruction:
+                    system_instruction = f"{trimmed_custom_instruction}\n\n{api_prompt}"
                 else:
                     system_instruction = (
                         self.default_system_instruction + "\n\n" + api_prompt
                     )
-                system_instruction = _add_search_tool_instruction(
-                    system_instruction,
-                    ha_tools,
-                    encourage_web_search and not self.supports_search_grounding,
-                )
+                if not use_custom_override:
+                    system_instruction = _add_search_tool_instruction(
+                        system_instruction,
+                        ha_tools,
+                        encourage_web_search and not self.supports_search_grounding,
+                    )
                 _LOGGER.debug(
                     "Loaded selected Home Assistant LLM APIs with %d tools",
                     len(ha_tools),
@@ -772,18 +848,22 @@ class LiveModelSTT(SpeechToTextEntity):
         else:
             _LOGGER.debug("No Home Assistant LLM APIs selected")
 
-        if self.supports_search_grounding:
-            system_instruction = _add_search_tool_instruction(
+        if not use_custom_override:
+            if self.supports_search_grounding:
+                system_instruction = _add_search_tool_instruction(
+                    system_instruction,
+                    [],
+                    encourage_web_search,
+                    native_search_grounding=True,
+                )
+            system_instruction = _add_end_conversation_instruction(
                 system_instruction,
-                [],
-                encourage_web_search,
-                native_search_grounding=True,
+                enable_sound_responses=sound_responses_enabled,
+                keep_listening=only_after_question,
             )
-        system_instruction = _add_end_conversation_instruction(
-            system_instruction,
-            enable_sound_responses=sound_responses_enabled,
-            keep_listening=only_after_question,
-        )
+            system_instruction = _add_response_language_instruction(
+                system_instruction, effective_language
+            )
 
         live_tools = _add_end_conversation_tool(
             _format_tools_for_live(
