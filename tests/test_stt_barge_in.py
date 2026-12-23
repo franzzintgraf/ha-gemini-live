@@ -1167,3 +1167,150 @@ async def test_no_speech_after_the_microphone_closed_is_not_an_error(entity_clas
     session.release_gate.set()
     result = await asyncio.wait_for(run_task, 5)
     assert result.result is SpeechResultState.SUCCESS and result.text is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_silent_response_tool_finishes_without_audio_or_speech(enabled):
+    from gemini_live.const import CONF_ENABLE_SILENT_RESPONSES
+
+    hass = FakeHass()
+    entity, manager, turns = _make_entity(
+        hass,
+        {"api_key": "k", CONF_ENABLE_SILENT_RESPONSES: enabled},
+        GeminiLiveSTT,
+    )
+
+    class SilentToolSession(ScriptedSession):
+        def __init__(self):
+            super().__init__(support_barge_in=False)
+            self.tool_responses = []
+
+        async def send_tool_responses(self, responses):
+            self.tool_responses.extend(responses)
+
+        async def receive(self):
+            yield LiveEvent(input_transcript="Turn on the kitchen light")
+            yield LiveEvent(tool_calls=[LiveToolCall("silent_response", "s-1", {})])
+            yield LiveEvent(tool_calls=[LiveToolCall("silent_response", "s-2", {})])
+            yield LiveEvent(
+                audio=AUDIO_A,
+                text="Done",
+                output_transcript="Done",
+            )
+            yield LiveEvent(turn_complete=True)
+
+    session = SilentToolSession()
+    client = ScriptedClient(session)
+    _bind_client(entity, client)
+    mic = MicStream()
+    mic.put(MIC_CHUNK)
+    mic.close()
+    result = await asyncio.wait_for(
+        entity._async_run_audio_stream_sdk(
+            _metadata(),
+            mic.chunks(),
+            "k",
+            "native-audio-test",
+            "v",
+            "",
+            True,
+            False,
+            False,
+            asyncio.Future(),
+            "conversation-silent",
+            None,
+        ),
+        5,
+    )
+    assert result.result is SpeechResultState.SUCCESS
+    assert result.text == "Turn on the kitchen light"
+    assert (
+        any(tool.name == "silent_response" for tool in client.captured_config.tools)
+        is enabled
+    )
+    assert ("silent_response" in client.captured_config.system_instruction) is enabled
+    assert ("success" in session.tool_responses[0].response) is enabled
+    assert "error" in session.tool_responses[1].response
+    turn = turns.take_voice_turn("conversation-silent", result.text)
+    assert turn is not None
+    if enabled:
+        assert turn.assistant_text == ""
+        assert turn.audio == b""
+        assert turn.complete_conversation is True
+        assert client.close_count == 1
+        assert not manager.should_continue_conversation("conversation-silent")
+    else:
+        chunks = [chunk async for chunk in turn.audio.async_chunks()]
+        assert chunks == [AUDIO_A]
+        assert manager.should_continue_conversation("conversation-silent")
+    await manager.async_close_all()
+
+
+@pytest.mark.parametrize("arguments", [{}, {"extra": 1}])
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_typed_silent_response_and_invalid_arguments(arguments, enabled):
+    from gemini_live.const import CONF_ENABLE_SILENT_RESPONSES
+    from gemini_live.conversation import GeminiLiveConversationAgent
+
+    hass = FakeHass()
+    entity, manager, turns = _make_entity(
+        hass,
+        {
+            "api_key": "k",
+            "model": "native-audio-test",
+            "voice": "v",
+            CONF_LLM_HASS_API: [],
+            CONF_ENABLE_SILENT_RESPONSES: enabled,
+        },
+        GeminiLiveSTT,
+    )
+    agent = GeminiLiveConversationAgent(hass, entity.entry)
+    agent.entity_id = "conversation.gemini_live"
+    agent._fire_conversation_entry = lambda *_args: None
+
+    class TextSilentSession(ScriptedSession):
+        def __init__(self):
+            super().__init__(support_barge_in=False)
+            self.tool_responses = []
+
+        async def send_text(self, text):
+            assert text == "Turn on the lamp"
+
+        async def send_tool_responses(self, responses):
+            self.tool_responses.extend(responses)
+
+        async def receive(self):
+            yield LiveEvent(
+                tool_calls=[LiveToolCall("silent_response", "s-1", arguments)]
+            )
+            yield LiveEvent(audio=AUDIO_A, output_transcript="Fallback speech")
+            yield LiveEvent(turn_complete=True)
+
+    class _ChatLog:
+        def __init__(self):
+            self.content = []
+
+        def async_add_assistant_content_without_tools(self, content):
+            self.content.append(content.content)
+
+    session = TextSilentSession()
+    _bind_client(agent, ScriptedClient(session))
+    user_input = SimpleNamespace(
+        text="Turn on the lamp",
+        language="en",
+        conversation_id="conversation-silent-text",
+        as_llm_context=lambda _domain: SimpleNamespace(language="en"),
+    )
+    try:
+        conv_result = await agent._async_handle_message(user_input, _ChatLog())
+        if enabled and not arguments:
+            assert session.tool_responses[0].response["success"] is True
+            assert conv_result.response.speech["plain"]["speech"] == ""
+            assert conv_result.continue_conversation is False
+            assert turns.take_audio("") is None
+        else:
+            assert "error" in session.tool_responses[0].response
+            assert conv_result.response.speech["plain"]["speech"] == "Fallback speech"
+            assert conv_result.continue_conversation is True
+    finally:
+        await manager.async_close_all()

@@ -27,6 +27,7 @@ from .const import (
     CONF_ELEVENLABS_AGENT_ID,
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
+    CONF_ENABLE_SILENT_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_MODEL,
     CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
@@ -45,6 +46,7 @@ from .const import (
     DEFAULT_AFFECTIVE_DIALOG,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
+    DEFAULT_ENABLE_SILENT_RESPONSES,
     DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION,
     DEFAULT_MODEL,
     DEFAULT_OVERRIDE_DEFAULT_INSTRUCTIONS,
@@ -470,6 +472,14 @@ def _provider_schema(
                 CONF_ENABLE_SOUND_RESPONSES,
                 default=current.get(
                     CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES
+                ),
+            )
+        ] = selector.BooleanSelector()
+        fields[
+            vol.Optional(
+                CONF_ENABLE_SILENT_RESPONSES,
+                default=current.get(
+                    CONF_ENABLE_SILENT_RESPONSES, DEFAULT_ENABLE_SILENT_RESPONSES
                 ),
             )
         ] = selector.BooleanSelector()

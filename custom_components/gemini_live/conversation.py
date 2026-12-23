@@ -27,6 +27,7 @@ from .const import (
     CONF_AFFECTIVE_DIALOG,
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
+    CONF_ENABLE_SILENT_RESPONSES,
     CONF_MODEL,
     CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
     CONF_PROVIDER,
@@ -47,6 +48,7 @@ from .const import (
     DEFAULT_THINKING_LEVEL,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
+    DEFAULT_ENABLE_SILENT_RESPONSES,
     DEFAULT_TRANSCRIBE_GEMINI,
     DEFAULT_TRANSCRIBE_GPT,
     DEFAULT_SEARCH_GROUNDING,
@@ -76,6 +78,7 @@ from .const import (
 from .stt import (
     END_CONVERSATION_TOOL_NAME,
     KEEP_LISTENING_TOOL_NAME,
+    SILENT_RESPONSE_TOOL_NAME,
     _add_end_conversation_instruction,
     _add_end_conversation_tool,
     _add_response_language_instruction,
@@ -215,6 +218,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         sound_responses_enabled = bool(
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
+        silent_responses_enabled = bool(
+            config.get(CONF_ENABLE_SILENT_RESPONSES, DEFAULT_ENABLE_SILENT_RESPONSES)
+        )
         keep_listening = follow_up_only_after_question(config)
         if self.supports_search_grounding:
             encourage_web_search = bool(
@@ -248,6 +254,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             instruction = _add_end_conversation_instruction(
                 instruction,
                 enable_sound_responses=sound_responses_enabled,
+                enable_silent_responses=silent_responses_enabled,
                 keep_listening=keep_listening,
             )
             return _add_response_language_instruction(instruction, effective_language)
@@ -257,6 +264,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             live_tools = _add_end_conversation_tool(
                 [],
                 enable_sound_responses=sound_responses_enabled,
+                enable_silent_responses=silent_responses_enabled,
                 keep_listening=keep_listening,
             )
             system_instruction = _finalize_instruction(system_instruction, [])
@@ -284,6 +292,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     encourage_web_search and not self.supports_search_grounding,
                 ),
                 enable_sound_responses=sound_responses_enabled,
+                enable_silent_responses=silent_responses_enabled,
                 keep_listening=keep_listening,
             )
 
@@ -302,6 +311,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             live_tools = _add_end_conversation_tool(
                 [],
                 enable_sound_responses=sound_responses_enabled,
+                enable_silent_responses=silent_responses_enabled,
                 keep_listening=keep_listening,
             )
             system_instruction = _finalize_instruction(system_instruction, [])
@@ -366,8 +376,12 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         audio_response_chunks: list[bytes] = []
         wav_data = b""
         sound_selected = False
+        silent_selected = False
         sound_responses_enabled = bool(
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
+        )
+        silent_responses_enabled = bool(
+            config.get(CONF_ENABLE_SILENT_RESPONSES, DEFAULT_ENABLE_SILENT_RESPONSES)
         )
         response_inactivity_timeout = float(
             config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
@@ -461,7 +475,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                         tool_result = {
                                             "error": "Sound responses are disabled"
                                         }
-                                    elif sound_selected:
+                                    elif sound_selected or silent_selected:
                                         tool_result = {
                                             "error": "A sound was already selected for this response"
                                         }
@@ -480,6 +494,36 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                                 f"[Sound: {tool_result['sound']}]"
                                             )
                                             wav_data = pcm_to_wav(pcm, 16000)
+                                elif tool_name == SILENT_RESPONSE_TOOL_NAME:
+                                    if not silent_responses_enabled:
+                                        tool_result = {
+                                            "error": "Silent responses are disabled"
+                                        }
+                                    elif sound_selected or silent_selected:
+                                        tool_result = {
+                                            "error": "A nonverbal or silent response was already selected for this response"
+                                        }
+                                    elif tool_args:
+                                        tool_result = {
+                                            "error": "silent_response takes no arguments"
+                                        }
+                                    else:
+                                        conversation_ended = True
+                                        session_manager.complete_conversation(
+                                            conversation_id
+                                        )
+                                        silent_selected = True
+                                        text_response_parts.clear()
+                                        audio_response_chunks.clear()
+                                        wav_data = b""
+                                        tool_result = {
+                                            "success": True,
+                                            "conversation_ended": True,
+                                            "response_mode": "silent",
+                                            "instruction": (
+                                                "Do not speak; the integration will finish silently and end the conversation."
+                                            ),
+                                        }
                                 elif llm_api is not None:
                                     _extend_timeout(timeout_cm)
                                     try:
@@ -533,18 +577,20 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                 await session.send_tool_responses(function_responses)
                                 _extend_timeout(timeout_cm)
 
-                        if response.text and not sound_selected:
+                        if response.text and not (sound_selected or silent_selected):
                             text_response_parts.append(response.text)
-                        if response.audio and not sound_selected:
+                        if response.audio and not (sound_selected or silent_selected):
                             audio_response_chunks.append(response.audio)
-                        if response.output_transcript and not sound_selected:
+                        if response.output_transcript and not (
+                            sound_selected or silent_selected
+                        ):
                             text_response_parts.append(response.output_transcript)
 
                         if response.turn_complete:
                             if (
                                 native_audio_model
                                 and not audio_response_chunks
-                                and not sound_selected
+                                and not (sound_selected or silent_selected)
                             ):
                                 _LOGGER.warning(
                                     "[turn=%s] text path turnComplete before audio; waiting",
@@ -586,6 +632,12 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         assistant_text = "".join(text_response_parts)
 
         if not assistant_text:
+            if silent_selected:
+                _LOGGER.debug(
+                    "[turn=%s] live-model finished silently via silent_response",
+                    turn_id,
+                )
+                return ""
             if conversation_ended:
                 # The model ended the conversation via the end_conversation
                 # tool without producing any text; that is a normal outcome.
@@ -691,14 +743,12 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         else:
             session_manager.reset_conversation(conversation_id)
             user_transcript = input_text
-            assistant_text = (
-                await self._async_process_text_live(
-                    input_text,
-                    user_input,
-                    conversation_id,
-                )
-                or self.error_response
+            live_reply = await self._async_process_text_live(
+                input_text,
+                user_input,
+                conversation_id,
             )
+            assistant_text = self.error_response if live_reply is None else live_reply
             chat_log.async_add_assistant_content_without_tools(
                 conversation.AssistantContent(
                     agent_id=self.entity_id,

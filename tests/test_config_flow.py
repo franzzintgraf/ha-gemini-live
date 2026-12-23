@@ -595,3 +595,27 @@ def test_override_default_instructions_and_multiline_system_instruction() -> Non
         marker.schema for marker in _provider_schema(PROVIDER_PERSONAPLEX).schema
     ]
     assert CONF_OVERRIDE_DEFAULT_INSTRUCTIONS not in personaplex_keys
+
+
+def test_silent_responses_are_opt_in_and_preserved_in_options() -> None:
+    from gemini_live.const import CONF_ENABLE_SILENT_RESPONSES
+
+    for provider in (PROVIDER_GEMINI, PROVIDER_OPENAI):
+        input_data = {
+            CONF_API_KEY: "key",
+            CONF_MODEL: _available_models(_provider_schema(provider))[0],
+            CONF_VOICE: _VALID_VOICE[provider],
+        }
+        assert (
+            _provider_schema(provider)(input_data)[CONF_ENABLE_SILENT_RESPONSES]
+            is False
+        )
+        assert (
+            _provider_schema(provider, {CONF_ENABLE_SILENT_RESPONSES: True})(
+                input_data
+            )[CONF_ENABLE_SILENT_RESPONSES]
+            is True
+        )
+    assert CONF_ENABLE_SILENT_RESPONSES not in [
+        marker.schema for marker in _provider_schema(PROVIDER_PERSONAPLEX).schema
+    ]

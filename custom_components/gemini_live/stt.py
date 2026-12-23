@@ -48,6 +48,7 @@ from .const import (
     CONF_DETAILED_LOGGING,
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
+    CONF_ENABLE_SILENT_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_MODEL,
     CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
@@ -71,6 +72,7 @@ from .const import (
     DEFAULT_TRANSCRIBE_GPT,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
+    DEFAULT_ENABLE_SILENT_RESPONSES,
     DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION,
     DEFAULT_OVERRIDE_DEFAULT_INSTRUCTIONS,
     DEFAULT_SYSTEM_INSTRUCTION,
@@ -197,6 +199,33 @@ _QUOTA_USER_MESSAGE = (
 
 END_CONVERSATION_TOOL_NAME = "end_conversation"
 KEEP_LISTENING_TOOL_NAME = "keep_listening"
+SILENT_RESPONSE_TOOL_NAME = "silent_response"
+
+_SILENT_RESPONSE_INSTRUCTION = (
+    "You may choose to finish silently with no speech and no sound by calling "
+    f"{SILENT_RESPONSE_TOOL_NAME} with no arguments. It ends the conversation "
+    "without sending any spoken reply or acknowledgement. Use it for simple, "
+    "successful action results when no explanation is needed (for example "
+    "turning lights or switches on or off). Perform the requested Home "
+    "Assistant action first; never signal success before the action succeeds. "
+    f"Call {SILENT_RESPONSE_TOOL_NAME} before producing any speech, at most "
+    "once per response, and do not speak afterwards. Answer questions needing "
+    "information, confirmation, or explanation with speech."
+)
+
+_SILENT_RESPONSE_TOOL = LiveTool(
+    name=SILENT_RESPONSE_TOOL_NAME,
+    description=(
+        "End the conversation silently with no speech and no sound cue. "
+        "Call only after the requested action succeeds and no spoken "
+        "acknowledgement or explanation is needed."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    },
+)
 
 _END_CONVERSATION_INSTRUCTION = (
     f"You MUST call {END_CONVERSATION_TOOL_NAME} as the FIRST action when the "
@@ -465,6 +494,7 @@ def _add_end_conversation_tool(
     tools: list[LiveTool],
     *,
     enable_sound_responses: bool = False,
+    enable_silent_responses: bool = False,
     keep_listening: bool = False,
 ) -> list[LiveTool]:
     """Add integration-owned response and conversation tools."""
@@ -473,6 +503,7 @@ def _add_end_conversation_tool(
         _END_CONVERSATION_TOOL,
         *([_KEEP_LISTENING_TOOL] if keep_listening else []),
         *([PLAY_SOUND_TOOL] if enable_sound_responses else []),
+        *([_SILENT_RESPONSE_TOOL] if enable_silent_responses else []),
     ]
 
 
@@ -480,6 +511,7 @@ def _add_end_conversation_instruction(
     system_instruction: str,
     *,
     enable_sound_responses: bool = False,
+    enable_silent_responses: bool = False,
     keep_listening: bool = False,
 ) -> str:
     """Tell Gemini when to finish the Home Assistant conversation."""
@@ -488,6 +520,8 @@ def _add_end_conversation_instruction(
         instruction += f"\n\n{_KEEP_LISTENING_INSTRUCTION}"
     if enable_sound_responses:
         instruction += f"\n\n{SOUND_INSTRUCTION}"
+    if enable_silent_responses:
+        instruction += f"\n\n{_SILENT_RESPONSE_INSTRUCTION}"
     return instruction
 
 
@@ -799,6 +833,9 @@ class LiveModelSTT(SpeechToTextEntity):
         sound_responses_enabled = bool(
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
+        silent_responses_enabled = bool(
+            config.get(CONF_ENABLE_SILENT_RESPONSES, DEFAULT_ENABLE_SILENT_RESPONSES)
+        )
         only_after_question = follow_up_only_after_question(config)
         api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
 
@@ -859,6 +896,7 @@ class LiveModelSTT(SpeechToTextEntity):
             system_instruction = _add_end_conversation_instruction(
                 system_instruction,
                 enable_sound_responses=sound_responses_enabled,
+                enable_silent_responses=silent_responses_enabled,
                 keep_listening=only_after_question,
             )
             system_instruction = _add_response_language_instruction(
@@ -874,6 +912,7 @@ class LiveModelSTT(SpeechToTextEntity):
             if llm_api
             else [],
             enable_sound_responses=sound_responses_enabled,
+            enable_silent_responses=silent_responses_enabled,
             keep_listening=only_after_question,
         )
         _LOGGER.debug(
@@ -946,6 +985,7 @@ class LiveModelSTT(SpeechToTextEntity):
         audio_sent = False
         audio_ended = False
         sound_selected = False
+        silent_selected = False
         connection_closed = False
         last_response_activity = time.monotonic()
         gemini_replied = asyncio.Event()
@@ -1113,7 +1153,7 @@ class LiveModelSTT(SpeechToTextEntity):
             async def receive_responses() -> None:
                 nonlocal audio_response_bytes, audio_response_chunk_count
                 nonlocal last_response_activity
-                nonlocal sound_selected
+                nonlocal sound_selected, silent_selected
                 nonlocal connection_closed
                 nonlocal no_speech_detected
                 replacement_response_pending = False
@@ -1163,6 +1203,7 @@ class LiveModelSTT(SpeechToTextEntity):
                             _LOGGER.debug("[turn=%s] user activity stopped", turn_id)
                         if response.interrupted:
                             sound_selected = False
+                            silent_selected = False
                             # An interrupted generation is followed by a
                             # replacement response in the same provider turn.
                             # Discard queued output audio but keep the Home
@@ -1248,7 +1289,7 @@ class LiveModelSTT(SpeechToTextEntity):
                                         tool_result = {
                                             "error": "Sound responses are disabled"
                                         }
-                                    elif sound_selected:
+                                    elif sound_selected or silent_selected:
                                         tool_result = {
                                             "error": "A sound was already selected for this response"
                                         }
@@ -1284,6 +1325,37 @@ class LiveModelSTT(SpeechToTextEntity):
                                                         + OPTIMAL_STREAM_CHUNK_SIZE
                                                     ]
                                                 )
+                                elif tool_name == SILENT_RESPONSE_TOOL_NAME:
+                                    if not silent_responses_enabled:
+                                        tool_result = {
+                                            "error": "Silent responses are disabled"
+                                        }
+                                    elif sound_selected or silent_selected:
+                                        tool_result = {
+                                            "error": "A nonverbal or silent response was already selected for this response"
+                                        }
+                                    elif tool_args:
+                                        tool_result = {
+                                            "error": "silent_response takes no arguments"
+                                        }
+                                    else:
+                                        session_manager.complete_conversation(
+                                            conversation_id
+                                        )
+                                        silent_selected = True
+                                        replacement_response_pending = False
+                                        response_audio_stream.interrupt()
+                                        response_audio_resampler.reset()
+                                        text_response_parts.clear()
+                                        gemini_replied.set()
+                                        tool_result = {
+                                            "success": True,
+                                            "conversation_ended": True,
+                                            "response_mode": "silent",
+                                            "instruction": (
+                                                "Do not speak; the integration will finish silently and end the conversation."
+                                            ),
+                                        }
                                 elif llm_api is not None:
                                     try:
                                         tool_input = llm.ToolInput(
@@ -1355,12 +1427,12 @@ class LiveModelSTT(SpeechToTextEntity):
 
                         last_response_activity = time.monotonic()
 
-                        if response.text and not sound_selected:
+                        if response.text and not (sound_selected or silent_selected):
                             text_response_parts.append(response.text)
                             if response_text_stream is not None:
                                 response_text_stream.add_chunk(response.text)
 
-                        if response.audio and not sound_selected:
+                        if response.audio and not (sound_selected or silent_selected):
                             if not gemini_replied.is_set():
                                 gemini_replied.set()
                                 if support_barge_in:
@@ -1386,7 +1458,7 @@ class LiveModelSTT(SpeechToTextEntity):
                         if (
                             transcribe_output
                             and response.output_transcript
-                            and not sound_selected
+                            and not (sound_selected or silent_selected)
                         ):
                             transcription = response.output_transcript
                             _LOGGER.debug(
@@ -1726,6 +1798,22 @@ class LiveModelSTT(SpeechToTextEntity):
             _LOGGER.warning("STT: No audio response received from the live model")
 
         final_text = input_transcript or response_text
+        if silent_selected and not first_audio.is_set():
+            user_text = input_transcript or fallback_user_text
+            turn_store.add_voice_turn(
+                PipelineTurn(
+                    conversation_id=conversation_id,
+                    user_text=user_text,
+                    assistant_text="",
+                    audio=b"",
+                    complete_conversation=True,
+                )
+            )
+            _LOGGER.debug(
+                "[turn=%s] silent_response completed; ending pipeline without TTS",
+                turn_id,
+            )
+            return SpeechResult(user_text, SpeechResultState.SUCCESS)
         if first_audio.is_set():
             # Must match the user_text published with the streaming turn so
             # the conversation agent's voice-turn lookup succeeds.
