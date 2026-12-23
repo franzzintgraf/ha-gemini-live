@@ -4,10 +4,33 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+- Strengthened the prompt and `keep_listening` tool description for conditional
+  follow-ups. The assistant is now instructed to clarify ambiguous requests
+  and call `keep_listening` before speaking whenever it expects a reply.
+
+- Added Gemini Live 1 (`gemini-live-1`), Google's successor to Gemini 4 Live.
+  It shares Gemini 4 Live's **Minimal** (default), **Low**, **Medium**, and
+  **High** thinking levels, speech language or region choice, extended voice
+  library, and tool-call handling.
+  [@srwi](https://github.com/srwi) implemented support and added tests in
+  [PR #26](https://github.com/matt123p/ha-gemini-live/pull/26).
+  [@reefbarman](https://github.com/reefbarman) contributed the documentation
+  and tested on a Voice PE and Echo Dot 3 in
+  [PR #28](https://github.com/matt123p/ha-gemini-live/pull/28).
+
+- Replaced the AWS Bedrock SDK with a direct HTTP/2 client for Nova Sonic.
+  Installing Gemini Live no longer downgrades the AWS CRT dependency used by
+  LG ThinQ. Existing Nova credentials and model selections still work with
+  the same Bedrock endpoint.
+  [Issue #25](https://github.com/matt123p/ha-gemini-live/issues/25)
+
+## 1.0.14
+
 - Added **Amazon Nova (Bedrock)** as an Assist provider. Nova 2.5 Sonic is the
   default, and Nova 2 Sonic is also available. Both models support voice and
   typed turns, streamed spoken replies, and Home Assistant tool calls. Setup
-  uses AWS IAM credentials and a supported Bedrock region.
+  requires AWS IAM credentials and a supported Bedrock region. This provider
+  does not accept API keys from nova.amazon.com.
   [Issue #23](https://github.com/matt123p/ha-gemini-live/issues/23)
 
 - Added Gemini 4 Live with **Minimal** (the fast default), **Low**, **Medium**,
