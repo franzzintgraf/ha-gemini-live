@@ -18,6 +18,7 @@ from .const import (
     ELEVENLABS_CACHE_SAVE_KEY,
     ELEVENLABS_CACHE_STORE_KEY,
     GEMINI_CLIENT_KEY,
+    GEMINI_EXTERNAL_COORDINATOR_KEY,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
     PROVIDER_ELEVENLABS,
@@ -29,6 +30,7 @@ from .elevenlabs import (
     async_delete_tools,
     async_update_agent,
 )
+from .external_speaker import ExternalSpeakerCoordinator
 from .runtime import LiveSessionManager, TurnStore
 from .utils import set_detailed_logging
 
@@ -53,6 +55,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         **entry.options,
         GEMINI_SESSION_MANAGER_KEY: LiveSessionManager(),
         GEMINI_TURN_STORE_KEY: TurnStore(),
+        GEMINI_EXTERNAL_COORDINATOR_KEY: ExternalSpeakerCoordinator(),
     }
 
     if config.get(CONF_PROVIDER) == PROVIDER_ELEVENLABS:
@@ -86,6 +89,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     if unload_ok:
         entry_data = hass.data[DOMAIN][entry.entry_id]
+        if coordinator := entry_data.get(GEMINI_EXTERNAL_COORDINATOR_KEY):
+            await coordinator.async_close_all()
         await entry_data[GEMINI_SESSION_MANAGER_KEY].async_close_all()
         if cached := entry_data.pop(GEMINI_CLIENT_KEY, None):
             _, gemini_client = cached

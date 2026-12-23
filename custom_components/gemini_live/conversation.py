@@ -55,8 +55,10 @@ from .const import (
     DOMAIN,
     MINIMAL_THINKING_LEVEL,
     MINIMAL_THINKING_MODELS,
+    GEMINI_EXTERNAL_COORDINATOR_KEY,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
+    GEMINI_TTS_ENTITY_ID_KEY,
     GEMINI_TURN_STORE_KEY,
     NOVA_SUPPORTED_LANGUAGES,
     OPENAI_SYSTEM_INSTRUCTION,
@@ -96,6 +98,11 @@ from .openai import OpenAIRealtimeClient
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
+from .external_speaker import (
+    ExternalSpeakerCoordinator,
+    PlaybackTracker,
+    find_external_speaker_route,
+)
 from .runtime import AudioStream, new_conversation_id
 from .sounds import PLAY_SOUND_TOOL_NAME, async_sound_response
 from .utils import pcm_to_wav
@@ -700,6 +707,100 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             fallback_assistant_text = self._ensure_unique_tts_placeholder(
                 voice_turn.assistant_text
             )
+            config = {**self.entry.data, **self.entry.options}
+            external_match = (
+                find_external_speaker_route(
+                    self.hass,
+                    config,
+                    getattr(user_input, "satellite_id", None),
+                    getattr(user_input, "device_id", None),
+                )
+                if voice_turn.audio
+                else None
+            )
+            if external_match is not None:
+                tts_entity_id = entry_data.get(GEMINI_TTS_ENTITY_ID_KEY)
+                if not tts_entity_id:
+                    _LOGGER.warning(
+                        "External speaker route matched %s but no TTS entity is "
+                        "registered for %s; falling back to satellite playback",
+                        external_match[1],
+                        self.entry.entry_id,
+                    )
+                    external_match = None
+            if external_match is not None:
+                route, resolved_satellite_id, resolved_device_id = external_match
+                external_token = f"{self.tts_placeholder} ext-{uuid4().hex[:8]}"
+                tracker = PlaybackTracker()
+                follow_up_future: asyncio.Future[bool] = (
+                    asyncio.get_running_loop().create_future()
+                )
+                turn_store.add_audio(
+                    external_token,
+                    voice_turn.audio,
+                    conversation_id=conversation_id,
+                    tracker=tracker,
+                )
+                coordinator = entry_data.get(GEMINI_EXTERNAL_COORDINATOR_KEY)
+                if coordinator is None:
+                    coordinator = ExternalSpeakerCoordinator()
+                    entry_data[GEMINI_EXTERNAL_COORDINATOR_KEY] = coordinator
+                response_timeout = float(
+                    config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
+                )
+                coordinator.schedule_delivery(
+                    self.hass,
+                    route=route,
+                    resolved_satellite_id=resolved_satellite_id,
+                    resolved_device_id=resolved_device_id,
+                    tts_entity_id=tts_entity_id,
+                    external_token=external_token,
+                    audio=voice_turn.audio,
+                    tracker=tracker,
+                    conversation_id=conversation_id,
+                    session_manager=session_manager,
+                    follow_up_future=follow_up_future,
+                    response_timeout=response_timeout,
+                )
+                try:
+                    if voice_turn.assistant_text_stream is not None:
+                        async for _chunk in voice_turn.assistant_text_stream.async_chunks():
+                            pass
+                        assistant_text = (
+                            voice_turn.assistant_text_stream.text
+                            or fallback_assistant_text
+                        )
+                    else:
+                        assistant_text = fallback_assistant_text
+                    chat_log.async_add_assistant_content_without_tools(
+                        conversation.AssistantContent(
+                            agent_id=self.entity_id,
+                            content=assistant_text,
+                        )
+                    )
+                    self._fire_conversation_entry(user_transcript, assistant_text)
+                    should_follow_up = session_manager.should_continue_conversation(
+                        conversation_id,
+                        only_after_question=follow_up_only_after_question(config),
+                    )
+                    if should_follow_up:
+                        if resolved_device_id:
+                            session_manager.register_pending_followup(
+                                conversation_id, resolved_device_id
+                            )
+                    else:
+                        session_manager.retire_or_close(self.hass, conversation_id)
+                    follow_up_future.set_result(should_follow_up)
+                finally:
+                    if not follow_up_future.done():
+                        follow_up_future.set_result(False)
+                intent_response = IntentResponse(language=language)
+                intent_response.async_set_speech("")
+                return conversation.ConversationResult(
+                    response=intent_response,
+                    conversation_id=conversation_id,
+                    continue_conversation=False,
+                )
             if voice_turn.assistant_text_stream is not None:
                 if not isinstance(voice_turn.audio, AudioStream):
                     raise RuntimeError("Streaming transcript has no streaming audio")

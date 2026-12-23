@@ -23,16 +23,23 @@ from .const import (
     CONF_AWS_REGION,
     CONF_AWS_SECRET_ACCESS_KEY,
     CONF_AWS_SESSION_TOKEN,
+    CONF_CONFIGURE_EXTERNAL_SPEAKERS,
     CONF_DETAILED_LOGGING,
     CONF_ELEVENLABS_AGENT_ID,
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_ENABLE_SILENT_RESPONSES,
+    CONF_EXTERNAL_SPEAKER_ROUTES,
+    CONF_FOLLOW_UP_ACTION,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
+    CONF_FOLLOW_UP_PREANNOUNCE,
+    CONF_MEDIA_PLAYER_ENTITY_ID,
     CONF_MODEL,
     CONF_OVERRIDE_DEFAULT_INSTRUCTIONS,
+    CONF_PLAYBACK_BUFFER,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
+    CONF_SATELLITE_ENTITY_ID,
     CONF_SEARCH_GROUNDING,
     CONF_SPEECH_LANGUAGE,
     CONF_SUPPORT_BARGE_IN,
@@ -50,6 +57,7 @@ from .const import (
     DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION,
     DEFAULT_MODEL,
     DEFAULT_OVERRIDE_DEFAULT_INSTRUCTIONS,
+    DEFAULT_PLAYBACK_BUFFER,
     DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SEARCH_GROUNDING,
     DEFAULT_SUPPORT_BARGE_IN,
@@ -74,7 +82,9 @@ from .const import (
     PERSONAPLEX_AVAILABLE_VOICES_INFO,
     PERSONAPLEX_DEFAULT_MODEL,
     PERSONAPLEX_DEFAULT_VOICE,
+    MAX_PLAYBACK_BUFFER,
     MAX_RESPONSE_TIMEOUT,
+    MIN_PLAYBACK_BUFFER,
     MIN_RESPONSE_TIMEOUT,
     PROVIDER_QWEN,
     PROVIDER_ELEVENLABS,
@@ -104,6 +114,11 @@ from .elevenlabs import (
     async_create_agent,
     async_list_voices,
     async_update_agent,
+)
+from .external_speaker import (
+    ExternalSpeakerRoute,
+    parse_external_speaker_routes,
+    validate_follow_up_action,
 )
 from .gemini import GeminiVoice, async_list_gemini_voices
 
@@ -245,6 +260,7 @@ def _provider_schema(
     *,
     gemini_voices: list[GeminiVoice] | None = None,
     gemini_voice_catalog: list[GeminiVoice] | None = None,
+    include_external_speakers_toggle: bool = False,
 ) -> vol.Schema:
     """Build a provider-specific setup/options schema.
 
@@ -574,6 +590,13 @@ def _provider_schema(
         fields[
             vol.Optional(CONF_THINKING_LEVEL, default=thinking_level)
         ] = _model_selector(thinking_levels)
+    if include_external_speakers_toggle and not is_personaplex:
+        fields[
+            vol.Optional(
+                CONF_CONFIGURE_EXTERNAL_SPEAKERS,
+                default=bool(current.get(CONF_CONFIGURE_EXTERNAL_SPEAKERS, False)),
+            )
+        ] = selector.BooleanSelector()
     return vol.Schema(fields)
 
 
@@ -616,6 +639,8 @@ class _GeminiSpeechFlow:
         step_id: str,
         user_input: dict[str, Any] | None,
         current: dict[str, Any],
+        *,
+        include_external_speakers_toggle: bool = False,
     ) -> config_entries.ConfigFlowResult | None:
         """Refresh model settings and only accept a voice from the current picker."""
         settings = {**current} if user_input is None else {**user_input}
@@ -698,6 +723,7 @@ class _GeminiSpeechFlow:
                 self.hass,
                 gemini_voices=voices,
                 gemini_voice_catalog=catalog,
+                include_external_speakers_toggle=include_external_speakers_toggle,
             ),
             errors=errors,
             description_placeholders=(
@@ -713,6 +739,8 @@ async def _async_elevenlabs_step(
     current: dict[str, Any],
     title: str,
     finish: Callable[[dict[str, Any]], Any],
+    *,
+    include_external_speakers_toggle: bool = False,
 ):
     """Run one ElevenLabs settings form: check the key, pick a voice, save.
 
@@ -726,7 +754,14 @@ async def _async_elevenlabs_step(
         voices = None
         if api_key := current.get(CONF_API_KEY):
             voices = await _async_elevenlabs_voices(hass, api_key)
-        return _elevenlabs_form(flow, step_id, current, voices, errors)
+        return _elevenlabs_form(
+            flow,
+            step_id,
+            current,
+            voices,
+            errors,
+            include_external_speakers_toggle=include_external_speakers_toggle,
+        )
     voices = await _async_elevenlabs_voices(hass, user_input[CONF_API_KEY])
     if voices is None:
         errors[CONF_API_KEY] = "invalid_auth"
@@ -747,7 +782,14 @@ async def _async_elevenlabs_step(
             data[CONF_ELEVENLABS_AGENT_ID] = agent_id
             data.setdefault(CONF_SYSTEM_INSTRUCTION, "")
             return finish(data)
-    return _elevenlabs_form(flow, step_id, {**current, **user_input}, voices, errors)
+    return _elevenlabs_form(
+        flow,
+        step_id,
+        {**current, **user_input},
+        voices,
+        errors,
+        include_external_speakers_toggle=include_external_speakers_toggle,
+    )
 
 
 def _elevenlabs_form(
@@ -756,10 +798,18 @@ def _elevenlabs_form(
     current: dict[str, Any],
     voices: list[tuple[str, str]] | None,
     errors: dict[str, str],
+    *,
+    include_external_speakers_toggle: bool = False,
 ):
     return flow.async_show_form(
         step_id=step_id,
-        data_schema=_provider_schema(PROVIDER_ELEVENLABS, current, flow.hass, voices),
+        data_schema=_provider_schema(
+            PROVIDER_ELEVENLABS,
+            current,
+            flow.hass,
+            voices,
+            include_external_speakers_toggle=include_external_speakers_toggle,
+        ),
         errors=errors,
         description_placeholders={"provider": "ElevenLabs"},
     )
@@ -839,15 +889,22 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
         config = {**entry.data, **entry.options}
         provider = _provider(config)
         if provider == PROVIDER_ELEVENLABS:
+            def _finish_reconfigure(data: dict[str, Any]):
+                if CONF_EXTERNAL_SPEAKER_ROUTES in config:
+                    data[CONF_EXTERNAL_SPEAKER_ROUTES] = config[
+                        CONF_EXTERNAL_SPEAKER_ROUTES
+                    ]
+                return self.async_update_reload_and_abort(
+                    entry, data_updates=data, options={}
+                )
+
             return await _async_elevenlabs_step(
                 self,
                 "reconfigure",
                 user_input,
                 config,
                 entry.title,
-                lambda data: self.async_update_reload_and_abort(
-                    entry, data_updates=data, options={}
-                ),
+                _finish_reconfigure,
             )
         if provider == PROVIDER_GEMINI:
             if form := await self._async_gemini_form("reconfigure", user_input, config):
@@ -856,6 +913,10 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = provider
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
+            if CONF_EXTERNAL_SPEAKER_ROUTES in config:
+                user_input[CONF_EXTERNAL_SPEAKER_ROUTES] = config[
+                    CONF_EXTERNAL_SPEAKER_ROUTES
+                ]
             return self.async_update_reload_and_abort(
                 entry,
                 data_updates=user_input,
@@ -878,28 +939,268 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
 class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow):
     """Manage live provider options."""
 
+    def __init__(self) -> None:
+        """Initialize per-flow external speaker editing state."""
+        self._pending_options: dict[str, Any] | None = None
+        self._routes: list[ExternalSpeakerRoute] = []
+        self._editing_satellite_id: str | None = None
+
+    async def _async_finish_or_manage_speakers(
+        self, data: dict[str, Any], existing_config: dict[str, Any]
+    ):
+        """Save options directly or open the external speaker route manager."""
+        manage_speakers = bool(data.pop(CONF_CONFIGURE_EXTERNAL_SPEAKERS, False))
+        existing_routes = parse_external_speaker_routes(
+            existing_config.get(CONF_EXTERNAL_SPEAKER_ROUTES)
+        )
+        if not manage_speakers:
+            if existing_routes or CONF_EXTERNAL_SPEAKER_ROUTES in existing_config:
+                data[CONF_EXTERNAL_SPEAKER_ROUTES] = [
+                    route.to_dict() for route in existing_routes
+                ]
+            return self.async_create_entry(title="", data=data)
+        self._pending_options = data
+        self._routes = list(existing_routes)
+        self._editing_satellite_id = None
+        return await self.async_step_external_speakers()
+
     async def async_step_init(self, user_input=None):
         """Update the provider's connection and response settings."""
         config = {**self.config_entry.data, **self.config_entry.options}
         provider = _provider(config)
         if provider == PROVIDER_ELEVENLABS:
-            return await _async_elevenlabs_step(
+            result = await _async_elevenlabs_step(
                 self,
                 "init",
                 user_input,
                 config,
                 self.config_entry.title,
-                lambda data: self.async_create_entry(title="", data=data),
+                lambda data: data,
+                include_external_speakers_toggle=True,
             )
+            if isinstance(result, dict):
+                return await self._async_finish_or_manage_speakers(result, config)
+            return result
         if provider == PROVIDER_GEMINI:
-            if form := await self._async_gemini_form("init", user_input, config):
+            if form := await self._async_gemini_form(
+                "init",
+                user_input,
+                config,
+                include_external_speakers_toggle=True,
+            ):
                 return form
         if user_input is not None:
             user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = provider
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
-            return self.async_create_entry(title="", data=user_input)
+            return await self._async_finish_or_manage_speakers(user_input, config)
         return self.async_show_form(
             step_id="init",
-            data_schema=_provider_schema(provider, config, self.hass),
+            data_schema=_provider_schema(
+                provider,
+                config,
+                self.hass,
+                include_external_speakers_toggle=True,
+            ),
+        )
+
+    async def async_step_external_speakers(self, user_input=None):
+        """Manage satellite-to-external-speaker routes."""
+        if user_input is not None:
+            action = user_input.get("action", "save")
+            if action == "add":
+                self._editing_satellite_id = None
+                return await self.async_step_external_speaker_route()
+            if action.startswith("edit:"):
+                self._editing_satellite_id = action.removeprefix("edit:")
+                return await self.async_step_external_speaker_route()
+            if action.startswith("remove:"):
+                target_id = action.removeprefix("remove:")
+                self._routes = [
+                    route
+                    for route in self._routes
+                    if route.satellite_entity_id != target_id
+                ]
+                return await self.async_step_external_speakers()
+            data = dict(self._pending_options or {})
+            data[CONF_EXTERNAL_SPEAKER_ROUTES] = [
+                route.to_dict() for route in self._routes
+            ]
+            return self.async_create_entry(title="", data=data)
+
+        options: list[selector.SelectOptionDict] = [
+            selector.SelectOptionDict(
+                value="add", label="Add satellite speaker route"
+            )
+        ]
+        summary_lines: list[str] = []
+        for route in self._routes:
+            mode = (
+                f"action: {route.follow_up_action}"
+                if route.follow_up_action
+                else (
+                    "assist_satellite.start_conversation "
+                    f"(preannounce: {'on' if route.follow_up_preannounce else 'off'})"
+                )
+            )
+            summary_lines.append(
+                f"- {route.satellite_entity_id} -> {route.media_player_entity_id} "
+                f"(buffer: {route.playback_buffer:g}s, {mode})"
+            )
+            options.append(
+                selector.SelectOptionDict(
+                    value=f"edit:{route.satellite_entity_id}",
+                    label=f"Edit {route.satellite_entity_id} -> {route.media_player_entity_id}",
+                )
+            )
+            options.append(
+                selector.SelectOptionDict(
+                    value=f"remove:{route.satellite_entity_id}",
+                    label=f"Remove {route.satellite_entity_id}",
+                )
+            )
+        options.append(
+            selector.SelectOptionDict(value="save", label="Save and finish")
+        )
+        routes_summary = (
+            "\n".join(summary_lines)
+            if summary_lines
+            else "No external speaker routes configured."
+        )
+        return self.async_show_form(
+            step_id="external_speakers",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        "action", default="save" if self._routes else "add"
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=options,
+                            mode=selector.SelectSelectorMode.LIST,
+                        )
+                    )
+                }
+            ),
+            description_placeholders={"routes_summary": routes_summary},
+        )
+
+    async def async_step_external_speaker_route(self, user_input=None):
+        """Add or edit a single satellite-to-external-speaker route."""
+        editing_route = next(
+            (
+                route
+                for route in self._routes
+                if self._editing_satellite_id
+                and route.satellite_entity_id == self._editing_satellite_id
+            ),
+            None,
+        )
+        errors: dict[str, str] = {}
+        current_values = user_input
+        if user_input is not None:
+            raw_action = user_input.get(CONF_FOLLOW_UP_ACTION, "")
+            try:
+                follow_up_action = validate_follow_up_action(raw_action)
+            except ValueError:
+                errors[CONF_FOLLOW_UP_ACTION] = "invalid_follow_up_action"
+            else:
+                new_route = ExternalSpeakerRoute(
+                    satellite_entity_id=user_input[CONF_SATELLITE_ENTITY_ID],
+                    media_player_entity_id=user_input[CONF_MEDIA_PLAYER_ENTITY_ID],
+                    playback_buffer=float(
+                        user_input.get(CONF_PLAYBACK_BUFFER, DEFAULT_PLAYBACK_BUFFER)
+                    ),
+                    follow_up_action=follow_up_action,
+                    follow_up_preannounce=bool(
+                        user_input.get(CONF_FOLLOW_UP_PREANNOUNCE, False)
+                    ),
+                )
+                excluded = {new_route.satellite_entity_id}
+                if self._editing_satellite_id:
+                    excluded.add(self._editing_satellite_id)
+                self._routes = [
+                    route
+                    for route in self._routes
+                    if route.satellite_entity_id not in excluded
+                ]
+                self._routes.append(new_route)
+                self._editing_satellite_id = None
+                return await self.async_step_external_speakers()
+
+        satellite_default = (
+            current_values.get(CONF_SATELLITE_ENTITY_ID)
+            if current_values is not None
+            else (editing_route.satellite_entity_id if editing_route else None)
+        )
+        media_player_default = (
+            current_values.get(CONF_MEDIA_PLAYER_ENTITY_ID)
+            if current_values is not None
+            else (editing_route.media_player_entity_id if editing_route else None)
+        )
+        buffer_default = (
+            current_values.get(CONF_PLAYBACK_BUFFER, DEFAULT_PLAYBACK_BUFFER)
+            if current_values is not None
+            else (
+                editing_route.playback_buffer
+                if editing_route
+                else DEFAULT_PLAYBACK_BUFFER
+            )
+        )
+        preannounce_default = (
+            bool(current_values.get(CONF_FOLLOW_UP_PREANNOUNCE, False))
+            if current_values is not None
+            else (editing_route.follow_up_preannounce if editing_route else False)
+        )
+        action_suggested = (
+            current_values.get(CONF_FOLLOW_UP_ACTION, "")
+            if current_values is not None
+            else (editing_route.follow_up_action if editing_route else "")
+        )
+
+        satellite_marker = (
+            vol.Required(CONF_SATELLITE_ENTITY_ID, default=satellite_default)
+            if satellite_default
+            else vol.Required(CONF_SATELLITE_ENTITY_ID)
+        )
+        media_player_marker = (
+            vol.Required(CONF_MEDIA_PLAYER_ENTITY_ID, default=media_player_default)
+            if media_player_default
+            else vol.Required(CONF_MEDIA_PLAYER_ENTITY_ID)
+        )
+        return self.async_show_form(
+            step_id="external_speaker_route",
+            data_schema=vol.Schema(
+                {
+                    satellite_marker: selector.EntitySelector(
+                        selector.EntitySelectorConfig(domain="assist_satellite")
+                    ),
+                    media_player_marker: selector.EntitySelector(
+                        selector.EntitySelectorConfig(domain="media_player")
+                    ),
+                    vol.Optional(
+                        CONF_PLAYBACK_BUFFER,
+                        default=buffer_default,
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=MIN_PLAYBACK_BUFFER,
+                            max=MAX_PLAYBACK_BUFFER,
+                            step=0.5,
+                            mode=selector.NumberSelectorMode.BOX,
+                            unit_of_measurement="seconds",
+                        )
+                    ),
+                    vol.Optional(
+                        CONF_FOLLOW_UP_PREANNOUNCE,
+                        default=preannounce_default,
+                    ): selector.BooleanSelector(),
+                    vol.Optional(
+                        CONF_FOLLOW_UP_ACTION,
+                        default="",
+                        description={"suggested_value": action_suggested},
+                    ): selector.TextSelector(
+                        selector.TextSelectorConfig(type=selector.TextSelectorType.TEXT)
+                    ),
+                }
+            ),
+            errors=errors,
         )

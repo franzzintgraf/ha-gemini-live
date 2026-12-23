@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import logging
+import time
 from typing import Any
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -35,6 +36,10 @@ SESSION_CLOSE_TIMEOUT = 3.0
 # Close idle live-model sessions before Gemini Live's 120-second server-side
 # client inactivity timeout terminates them with 409 ABORTED / WS 1008.
 SESSION_IDLE_TIMEOUT = 90.0
+
+# How long to keep a session waiting for a satellite to re-open its microphone
+# after external speaker playback finishes.
+PENDING_FOLLOWUP_TTL = 60.0
 
 
 @dataclass(slots=True)
@@ -67,8 +72,10 @@ class AudioStream:
         on_cancel: Callable[[], None] | None = None,
         max_buffer_bytes: int | None = AUDIO_STREAM_MAX_BUFFER_BYTES,
         pause_before_consumer: bool = True,
+        sample_rate: int | None = None,
     ) -> None:
         """Initialize an audio stream."""
+        self.sample_rate = sample_rate
         self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._finished = False
         self._on_cancel = on_cancel
@@ -215,9 +222,9 @@ class TurnStore:
     def __init__(self) -> None:
         """Initialize the turn store."""
         self._voice_turns: deque[PipelineTurn] = deque(maxlen=100)
-        self._audio: deque[tuple[str | None, str, bytes | AudioStream]] = deque(
-            maxlen=100
-        )
+        self._audio: deque[
+            tuple[str | None, str, bytes | AudioStream, Any | None]
+        ] = deque(maxlen=100)
         self._streaming_audio: deque[tuple[str | None, TextStream, AudioStream]] = (
             deque(maxlen=100)
         )
@@ -237,14 +244,14 @@ class TurnStore:
 
     def _discard_stale_voice_audio(self, conversation_id: str) -> None:
         """Discard unconsumed audio left by an earlier voice turn in the same conversation."""
-        remaining_audio: deque[tuple[str | None, str, bytes | AudioStream]] = deque(
-            maxlen=100
-        )
-        for entry_conv_id, text, audio in self._audio:
+        remaining_audio: deque[
+            tuple[str | None, str, bytes | AudioStream, Any | None]
+        ] = deque(maxlen=100)
+        for entry_conv_id, text, audio, tracker in self._audio:
             if entry_conv_id == conversation_id and isinstance(audio, AudioStream):
                 audio.finish()
                 continue
-            remaining_audio.append((entry_conv_id, text, audio))
+            remaining_audio.append((entry_conv_id, text, audio, tracker))
         self._audio = remaining_audio
 
         remaining_streaming: deque[tuple[str | None, TextStream, AudioStream]] = deque(
@@ -276,18 +283,27 @@ class TurnStore:
         assistant_text: str,
         audio: bytes | AudioStream,
         conversation_id: str | None = None,
+        *,
+        tracker: Any | None = None,
     ) -> None:
         """Store one response's audio for the TTS stage."""
         if audio:
-            self._audio.append((conversation_id, assistant_text, audio))
+            self._audio.append((conversation_id, assistant_text, audio, tracker))
+
+    def take_audio_with_tracker(
+        self, assistant_text: str
+    ) -> tuple[bytes | AudioStream | None, Any | None]:
+        """Take the oldest audio response and optional tracker matching the TTS message."""
+        for index, (_conv_id, text, audio, tracker) in enumerate(self._audio):
+            if text == assistant_text:
+                del self._audio[index]
+                return audio, tracker
+        return None, None
 
     def take_audio(self, assistant_text: str) -> bytes | AudioStream | None:
         """Take the oldest audio response matching the TTS message."""
-        for index, (_conv_id, text, audio) in enumerate(self._audio):
-            if text == assistant_text:
-                del self._audio[index]
-                return audio
-        return None
+        audio, _tracker = self.take_audio_with_tracker(assistant_text)
+        return audio
 
     def add_streaming_audio(
         self,
@@ -353,6 +369,7 @@ class LiveSessionManager:
         self._cancel_tasks: dict[str, asyncio.Task[Any]] = {}
         self._idle_timers: dict[str, asyncio.TimerHandle] = {}
         self._idle_close_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._pending_followups: dict[str, tuple[str, float]] = {}
 
     @asynccontextmanager
     async def acquire(
@@ -434,6 +451,7 @@ class LiveSessionManager:
         self._sessions_to_retire.clear()
         self._listen_requested.clear()
         self._cleanup_registered.clear()
+        self._pending_followups.clear()
 
     def complete_conversation(self, conversation_id: str) -> None:
         """Mark a conversation complete and retire its session after the turn."""
@@ -591,6 +609,83 @@ class LiveSessionManager:
         """Keep listening after the current reply (the model asked a question)."""
         self._listen_requested.add(conversation_id)
 
+    def register_pending_followup(
+        self,
+        conversation_id: str,
+        device_id: str,
+        ttl: float = PENDING_FOLLOWUP_TTL,
+    ) -> None:
+        """Keep an open session available for a deferred satellite follow-up."""
+        if not device_id:
+            return
+        self._pending_followups[device_id] = (conversation_id, time.monotonic() + ttl)
+
+    def refresh_pending_followup(
+        self,
+        device_id: str,
+        ttl: float = PENDING_FOLLOWUP_TTL,
+    ) -> None:
+        """Extend the expiry time of a pending follow-up for a device."""
+        if not device_id or device_id not in self._pending_followups:
+            return
+        conversation_id, _expires_at = self._pending_followups[device_id]
+        self._pending_followups[device_id] = (conversation_id, time.monotonic() + ttl)
+
+    def clear_pending_followup(
+        self,
+        device_id: str | None,
+        conversation_id: str | None = None,
+    ) -> None:
+        """Discard a pending follow-up entry for a device."""
+        if not device_id:
+            return
+        entry = self._pending_followups.get(device_id)
+        if entry is None:
+            return
+        pending_conv_id, _expires_at = entry
+        if conversation_id is None or pending_conv_id == conversation_id:
+            self._pending_followups.pop(device_id, None)
+
+    def adopt_pending_followup(
+        self,
+        new_conversation_id: str,
+        device_id: str | None,
+    ) -> str | None:
+        """Move a pending follow-up's open session onto a new conversation ID."""
+        if not device_id:
+            return None
+        entry = self._pending_followups.pop(device_id, None)
+        if entry is None:
+            return None
+        old_conversation_id, expires_at = entry
+        if (
+            time.monotonic() > expires_at
+            or old_conversation_id == new_conversation_id
+        ):
+            return None
+        connection = self._connections.get(old_conversation_id)
+        if (
+            connection is None
+            or not self._is_open(connection.session)
+            or new_conversation_id in self._connections
+        ):
+            return None
+        self._cancel_idle_timer(old_conversation_id)
+        self._connections[new_conversation_id] = self._connections.pop(
+            old_conversation_id
+        )
+        self._completed_conversations.discard(old_conversation_id)
+        self._sessions_to_retire.discard(old_conversation_id)
+        self._listen_requested.discard(old_conversation_id)
+        self._cleanup_registered.discard(old_conversation_id)
+        _LOGGER.info(
+            "Adopted pending follow-up session %s -> %s for device %s",
+            old_conversation_id,
+            new_conversation_id,
+            device_id,
+        )
+        return old_conversation_id
+
     def register_chat_session(
         self,
         hass: HomeAssistant,
@@ -622,6 +717,11 @@ class LiveSessionManager:
             self._completed_conversations.discard(conversation_id)
             self._sessions_to_retire.discard(conversation_id)
             self._listen_requested.discard(conversation_id)
+            for dev_id, (pending_conv_id, _expires_at) in list(
+                self._pending_followups.items()
+            ):
+                if pending_conv_id == conversation_id:
+                    self._pending_followups.pop(dev_id, None)
 
     def _lock_for(self, conversation_id: str) -> asyncio.Lock:
         """Return the serialization lock for a conversation."""

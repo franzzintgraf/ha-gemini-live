@@ -27,6 +27,8 @@ from .const import (
     CONF_PROVIDER,
     CONF_SUPPORT_BARGE_IN,
     DOMAIN,
+    GEMINI_LIVE_LISTEN_TOKEN_PREFIX,
+    GEMINI_TTS_ENTITY_ID_KEY,
     GEMINI_TURN_STORE_KEY,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
@@ -38,6 +40,7 @@ from .const import (
     NOVA_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
+from .external_speaker import wav_duration_seconds
 from .runtime import AudioStream
 from .utils import pcm_to_wav, streaming_wav_header
 
@@ -95,6 +98,27 @@ class GeminiLiveTTS(TextToSpeechEntity):
         self._attr_name = self.integration_name
         self._attr_unique_id = f"{entry.entry_id}_tts"
 
+    async def async_added_to_hass(self) -> None:
+        """Register this TTS entity ID for external speaker delivery."""
+        await super().async_added_to_hass()
+        entry_data = self.hass.data.get(self.integration_domain, {}).get(
+            self.entry.entry_id
+        )
+        if entry_data is not None and self.entity_id:
+            entry_data[GEMINI_TTS_ENTITY_ID_KEY] = self.entity_id
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister this TTS entity ID on unload/removal."""
+        entry_data = self.hass.data.get(self.integration_domain, {}).get(
+            self.entry.entry_id
+        )
+        if (
+            entry_data is not None
+            and entry_data.get(GEMINI_TTS_ENTITY_ID_KEY) == self.entity_id
+        ):
+            entry_data.pop(GEMINI_TTS_ENTITY_ID_KEY, None)
+        await super().async_will_remove_from_hass()
+
     @property
     def default_language(self) -> str:
         """Return the default language."""
@@ -132,14 +156,24 @@ class GeminiLiveTTS(TextToSpeechEntity):
         options: dict[str, Any] | None = None,
     ) -> TtsAudioType:
         """Retrieve the cached audio response from hass.data."""
+        if message.startswith(GEMINI_LIVE_LISTEN_TOKEN_PREFIX):
+            return "wav", self._get_short_silence_wav()
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
-        audio = entry_data[self.turn_store_key].take_audio(message)
+        turn_store = entry_data[self.turn_store_key]
+        if hasattr(turn_store, "take_audio_with_tracker"):
+            audio, tracker = turn_store.take_audio_with_tracker(message)
+        else:
+            audio, tracker = turn_store.take_audio(message), None
         _LOGGER.debug(
             "TTS: async_get_tts_audio called | message=%r | matched_audio=%s",
             message[:80] if message else "(none)",
             len(audio) if isinstance(audio, bytes) else type(audio).__name__,
         )
         if isinstance(audio, bytes):
+            if tracker is not None:
+                tracker.mark_started()
+                tracker.set_duration(wav_duration_seconds(audio))
+                tracker.mark_finished()
             return "wav", audio
 
         _LOGGER.debug(
@@ -173,12 +207,41 @@ class GeminiLiveTTS(TextToSpeechEntity):
         except StopAsyncIteration:
             initial_text = ""
 
+        def _short_silence_response() -> TTSAudioResponse:
+            short_wav = self._get_short_silence_wav()
+
+            async def short_silence_gen() -> AsyncGenerator[bytes]:
+                if self._support_barge_in:
+                    with wave.open(io.BytesIO(short_wav), "rb") as wav:
+                        header = streaming_wav_header(wav.getframerate())
+                        pcm = wav.readframes(wav.getnframes())
+                    yield header
+                    yield pcm
+                    return
+                yield short_wav
+
+            return TTSAudioResponse("wav", short_silence_gen())
+
+        if initial_text.startswith(GEMINI_LIVE_LISTEN_TOKEN_PREFIX):
+            try:
+                async for _chunk in request.message_gen:
+                    pass
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("TTS listen-token message drain stopped early", exc_info=True)
+            return _short_silence_response()
+
         audio = turn_store.take_streaming_audio(initial_text)
         message = initial_text
+        tracker = None
 
         if audio is None:
             message += "".join([chunk async for chunk in request.message_gen])
-            audio = turn_store.take_audio(message)
+            if message.startswith(GEMINI_LIVE_LISTEN_TOKEN_PREFIX):
+                return _short_silence_response()
+            if hasattr(turn_store, "take_audio_with_tracker"):
+                audio, tracker = turn_store.take_audio_with_tracker(message)
+            else:
+                audio, tracker = turn_store.take_audio(message), None
 
         async def data_gen() -> AsyncGenerator[bytes]:
             if isinstance(audio, AudioStream):
@@ -206,14 +269,21 @@ class GeminiLiveTTS(TextToSpeechEntity):
                     unsubscribe_interrupt = audio.subscribe_interrupt(
                         on_audio_interrupt
                     )
+                stream_sample_rate = audio.sample_rate or (
+                    NATIVE_AUDIO_SAMPLE_RATE if self._native_rate_output else 16000
+                )
                 try:
-                    yield streaming_wav_header(
-                        NATIVE_AUDIO_SAMPLE_RATE if self._native_rate_output else 16000
-                    )
+                    if tracker is not None:
+                        tracker.mark_started()
+                    yield streaming_wav_header(stream_sample_rate)
                     async with aclosing(audio.async_chunks()) as chunks:
                         async for chunk in chunks:
+                            if tracker is not None:
+                                tracker.add_pcm_bytes(len(chunk), stream_sample_rate)
                             yield chunk
                 finally:
+                    if tracker is not None:
+                        tracker.mark_finished()
                     if unsubscribe_interrupt is not None:
                         unsubscribe_interrupt()
                     drain_task.cancel()
@@ -221,14 +291,21 @@ class GeminiLiveTTS(TextToSpeechEntity):
                         await drain_task
                 return
             buffered_audio = audio or self._get_dummy_wav()
-            if self._support_barge_in:
-                with wave.open(io.BytesIO(buffered_audio), "rb") as wav:
-                    header = streaming_wav_header(wav.getframerate())
-                    pcm = wav.readframes(wav.getnframes())
-                yield header
-                yield pcm
-                return
-            yield buffered_audio
+            if tracker is not None:
+                tracker.mark_started()
+                tracker.set_duration(wav_duration_seconds(buffered_audio))
+            try:
+                if self._support_barge_in:
+                    with wave.open(io.BytesIO(buffered_audio), "rb") as wav:
+                        header = streaming_wav_header(wav.getframerate())
+                        pcm = wav.readframes(wav.getnframes())
+                    yield header
+                    yield pcm
+                    return
+                yield buffered_audio
+            finally:
+                if tracker is not None:
+                    tracker.mark_finished()
 
         _LOGGER.debug(
             "TTS: async_stream_tts_audio called | message=%r | streaming=%s",
@@ -242,6 +319,11 @@ class GeminiLiveTTS(TextToSpeechEntity):
         # 16000 samples/sec * 2 bytes/sample * 1 sec = 32000 bytes of zero
         pcm_data = b"\x00" * 32000
         return pcm_to_wav(pcm_data, 16000)
+
+    def _get_short_silence_wav(self) -> bytes:
+        """Return 50 ms of silence as 16kHz mono 16-bit PCM WAV."""
+        # 16000 samples/sec * 2 bytes/sample * 0.05 sec = 1600 bytes of zero
+        return pcm_to_wav(b"\x00" * 1600, 16000)
 
 
 class GPTRealtimeTTS(GeminiLiveTTS):

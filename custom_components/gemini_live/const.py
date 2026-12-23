@@ -22,6 +22,13 @@ CONF_THINKING_LEVEL = "thinking_level"
 CONF_SUPPORT_BARGE_IN = "support_barge_in"
 CONF_AFFECTIVE_DIALOG = "affective_dialog"
 CONF_RESPONSE_TIMEOUT = "response_timeout"
+CONF_EXTERNAL_SPEAKER_ROUTES = "external_speaker_routes"
+CONF_CONFIGURE_EXTERNAL_SPEAKERS = "configure_external_speakers"
+CONF_SATELLITE_ENTITY_ID = "satellite_entity_id"
+CONF_MEDIA_PLAYER_ENTITY_ID = "media_player_entity_id"
+CONF_PLAYBACK_BUFFER = "playback_buffer"
+CONF_FOLLOW_UP_ACTION = "follow_up_action"
+CONF_FOLLOW_UP_PREANNOUNCE = "follow_up_preannounce"
 
 DEFAULT_MODEL = "gemini-3.1-flash-live-preview"
 DEFAULT_VOICE = "Puck"
@@ -39,6 +46,9 @@ DEFAULT_AFFECTIVE_DIALOG = False
 DEFAULT_RESPONSE_TIMEOUT = 30
 MIN_RESPONSE_TIMEOUT = 15
 MAX_RESPONSE_TIMEOUT = 120
+DEFAULT_PLAYBACK_BUFFER = 2.0
+MIN_PLAYBACK_BUFFER = 0.0
+MAX_PLAYBACK_BUFFER = 15.0
 PROVIDER_GEMINI = "gemini"
 PROVIDER_OPENAI = "openai"
 PROVIDER_PERSONAPLEX = "personaplex"
@@ -124,6 +134,7 @@ def qwen_supports_tools(model: str | None) -> bool:
 
 
 GEMINI_LIVE_TTS_PLACEHOLDER = "-- gemini live --"
+GEMINI_LIVE_LISTEN_TOKEN_PREFIX = "-- gemini live listen --"
 DEFAULT_SYSTEM_INSTRUCTION = (
     "You are a helpful, concise voice assistant for the user's smart home, powered by Home Assistant. "
     "Use the available tools to control devices, check states, run scripts, and query sensors. "
@@ -374,6 +385,8 @@ AVAILABLE_VOICES: list[str] = list(
 GEMINI_CLIENT_KEY = "gemini_client"
 GEMINI_SESSION_MANAGER_KEY = "session_manager"
 GEMINI_TURN_STORE_KEY = "turn_store"
+GEMINI_TTS_ENTITY_ID_KEY = "tts_entity_id"
+GEMINI_EXTERNAL_COORDINATOR_KEY = "external_speaker_coordinator"
 ELEVENLABS_CACHE_KEY = "elevenlabs_cache"
 ELEVENLABS_CACHE_SAVE_KEY = "elevenlabs_cache_save"
 ELEVENLABS_CACHE_STORE_KEY = "elevenlabs_cache_store"

@@ -80,6 +80,7 @@ from .const import (
     DOMAIN,
     MINIMAL_THINKING_LEVEL,
     MINIMAL_THINKING_MODELS,
+    GEMINI_EXTERNAL_COORDINATOR_KEY,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
@@ -777,6 +778,10 @@ class LiveModelSTT(SpeechToTextEntity):
         started_at = time.monotonic()
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
         session_manager = entry_data[self.session_manager_key]
+        if device_id:
+            if coordinator := entry_data.get(GEMINI_EXTERNAL_COORDINATOR_KEY):
+                coordinator.cancel_for_device(device_id)
+            session_manager.adopt_pending_followup(conversation_id, device_id)
         if await session_manager.async_prepare_for_new_turn(conversation_id):
             _LOGGER.info(
                 "[turn=%s] stopped previous provider listener for conversation %s",
@@ -996,19 +1001,20 @@ class LiveModelSTT(SpeechToTextEntity):
             if support_barge_in
             else OPTIMAL_STREAM_CHUNK_SIZE
         )
+        # Barge-in playback requires 16 kHz. Otherwise keep the model's native
+        # 24 kHz audio and let Core convert it for the consumer, which
+        # preserves the voice's high frequencies (any 16 kHz sound cue is
+        # upsampled to 24 kHz to match).
+        native_rate_output = not support_barge_in
         response_audio_stream = AudioStream(
             lambda: session_manager.cancel_conversation(self.hass, conversation_id),
             max_buffer_bytes=(
                 AUDIO_STREAM_MAX_BUFFER_BYTES if support_barge_in else None
             ),
             pause_before_consumer=not transcribe_output,
+            sample_rate=24000 if native_rate_output else 16000,
         )
         response_audio_resampler = PCM24kTo16kStreamResampler()
-        # Barge-in playback requires 16 kHz. Otherwise keep the model's native
-        # 24 kHz audio and let Core convert it for the consumer, which
-        # preserves the voice's high frequencies (any 16 kHz sound cue is
-        # upsampled to 24 kHz to match).
-        native_rate_output = not support_barge_in
         response_text_stream = TextStream() if transcribe_output else None
 
         # The placeholder must carry the turn id: Home Assistant caches TTS

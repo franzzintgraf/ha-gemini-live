@@ -170,7 +170,8 @@
           "affective_dialog": "Affective dialog",
           "llm_hass_api": "LLM APIs",
           "transcribe_qwen": "Transcribe Qwen",
-          "transcribe_elevenlabs": "Transcribe ElevenLabs"
+          "transcribe_elevenlabs": "Transcribe ElevenLabs",
+          "configure_external_speakers": "Configure external speaker routes"
         },
         "data_description": {
           "aws_access_key_id": "Use an IAM identity with permission to invoke the selected Bedrock model. Audio, text, Home Assistant tool schemas, and tool results are sent to Bedrock.",
@@ -192,7 +193,33 @@
           "affective_dialog": "Let the model pick up on the tone and emotion in your voice and adapt its own speaking style to match, so replies sound more empathetic and natural. Only available on Gemini 2.5 Flash Native Audio Preview (12-2025).",
           "llm_hass_api": "Choose the Home Assistant LLM APIs whose tools the live model may use. Select Assist for smart-home control and Memory Management for long-term memory.",
           "transcribe_qwen": "Stream the spoken-response transcript from Qwen into Home Assistant.",
-          "transcribe_elevenlabs": "Stream the ElevenLabs agent's response text into Home Assistant. Disabling this gives the lowest reply-audio latency."
+          "transcribe_elevenlabs": "Stream the ElevenLabs agent's response text into Home Assistant. Disabling this gives the lowest reply-audio latency.",
+          "configure_external_speakers": "Open the multi-satellite speaker route manager after submitting to redirect spoken voice replies to external media players with playback-aware follow-up listening."
+        }
+      },
+      "external_speakers": {
+        "title": "External speaker routes",
+        "description": "Route spoken voice replies from specific Assist satellites to external media players. Typed Assist chats and silent responses are never redirected.\n\n{routes_summary}",
+        "data": {
+          "action": "Action"
+        }
+      },
+      "external_speaker_route": {
+        "title": "External speaker route",
+        "description": "Map an Assist satellite to an external media player. After playback completes (plus the buffer delay), follow-up questions re-open the satellite microphone while preserving the live conversation.",
+        "data": {
+          "satellite_entity_id": "Assist satellite",
+          "media_player_entity_id": "External media player",
+          "playback_buffer": "Playback tail buffer",
+          "follow_up_preannounce": "Play preannounce chime before follow-up listening",
+          "follow_up_action": "Custom follow-up action (optional)"
+        },
+        "data_description": {
+          "satellite_entity_id": "Voice satellite whose spoken responses should be redirected.",
+          "media_player_entity_id": "Media player that will play the redirected responses via tts.speak.",
+          "playback_buffer": "Extra delay in seconds after audio duration finishes before re-opening the satellite microphone (useful for Music Assistant or speaker buffering).",
+          "follow_up_preannounce": "When using the default assist_satellite.start_conversation follow-up trigger, play the satellite's preannounce chime before listening.",
+          "follow_up_action": "Optional domain.service action to re-open listening directly (for example esphome.respeaker_xvf3800_assistant_start_va). Leave empty to use assist_satellite.start_conversation with a short silent clip."
         }
       }
     },
@@ -202,7 +229,8 @@
       "gemini_no_voices": "No extended voices match this speech language. Try another language, clear the field, or turn off the extended voice library.",
       "gemini_invalid_voice": "Choose a voice from the current list.",
       "invalid_auth": "The API key was not accepted.",
-      "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details."
+      "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details.",
+      "invalid_follow_up_action": "Enter a valid Home Assistant service action in domain.service format, or leave empty."
     }
   },
   "issues": {
